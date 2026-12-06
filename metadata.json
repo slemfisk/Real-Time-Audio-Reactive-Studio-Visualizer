@@ -1,0 +1,6 @@
+{
+  "name": "Vektor DSP",
+  "description": "Real-time WebGL2 audio-reactive studio visualizer with multi-pass GLSL 300 es shaders, perceptual 6-band DSP, modular patch matrix, cloud preset sharing, and MP4 video export.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
