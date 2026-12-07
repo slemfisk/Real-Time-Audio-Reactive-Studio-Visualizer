@@ -250,6 +250,8 @@ interface StudioStoreState {
   rightDrawerOpen: boolean;
   activeModal: 'none' | 'audio' | 'save' | 'export';
   uploadedTrackName: string | null;
+  /** True while an offline render owns the canvas; locks shortcuts and modal dismissal. */
+  offlineRenderActive: boolean;
   toasts: StudioToast[];
 
   // Actions
@@ -270,6 +272,7 @@ interface StudioStoreState {
   setRightTab: (tab: 'inspector' | 'matrix' | 'post') => void;
   setActiveModal: (modal: 'none' | 'audio' | 'save' | 'export') => void;
   setUploadedTrackName: (name: string | null) => void;
+  setOfflineRenderActive: (active: boolean) => void;
   setActivePresetMeta: (name: string, slug: string | null) => void;
   pushToast: (kind: StudioToastKind, message: string) => void;
   dismissToast: (id: string) => void;
@@ -285,6 +288,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   rightDrawerOpen: true,
   activeModal: 'none',
   uploadedTrackName: null,
+  offlineRenderActive: false,
   toasts: [],
 
   setShaderScene: (shaderId) => {
@@ -380,6 +384,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   setRightTab: (tab) => set({ rightTab: tab, rightDrawerOpen: true }),
   setActiveModal: (modal) => set({ activeModal: modal }),
   setUploadedTrackName: (name) => set({ uploadedTrackName: name }),
+  setOfflineRenderActive: (active) => set({ offlineRenderActive: active }),
   setActivePresetMeta: (name, slug) => {
     set({ activePresetName: name, activePresetSlug: slug });
     persistWorkspace(get());

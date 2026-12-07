@@ -3,10 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Eye, Info, Volume2, VolumeX, X } from 'lucide-react';
 import { studioAudioEngine } from './audio/audioEngine';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import type { OfflineRenderBridge } from './components/OfflineRenderPanel';
 import { PresetDrawer } from './components/PresetDrawer';
 import { RightStudioDrawer } from './components/RightStudioDrawer';
 import { StudioModals } from './components/StudioModals';
@@ -20,6 +21,7 @@ function StudioWorkspace() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<StudioWebGLRenderer | null>(null);
   const exportLockRef = useRef<boolean>(false);
+  const liveLoopRef = useRef<{ pause: () => void; resume: () => void } | null>(null);
 
   const [audioReady, setAudioReady] = useState(
     () => studioAudioEngine.getContextState() === 'running'
@@ -123,8 +125,10 @@ function StudioWorkspace() {
     let rafId = 0;
     let prevTimeMs = performance.now();
     let elapsedSec = 0;
+    let paused = false;
 
     const loop = (nowMs: number) => {
+      if (paused) return;
       rafId = requestAnimationFrame(loop);
 
       // Pause rendering when background tab is hidden unless an active video export is running
@@ -163,12 +167,40 @@ function StudioWorkspace() {
 
     rafId = requestAnimationFrame(loop);
 
+    // Lets the offline renderer take exclusive ownership of the canvas and GL pipeline
+    liveLoopRef.current = {
+      pause: () => {
+        if (paused) return;
+        paused = true;
+        cancelAnimationFrame(rafId);
+      },
+      resume: () => {
+        if (!paused) return;
+        paused = false;
+        // Restart the dt clock so the gap is not fed into envelopes or DRS
+        prevTimeMs = performance.now();
+        rafId = requestAnimationFrame(loop);
+      },
+    };
+
     return () => {
+      paused = true;
       cancelAnimationFrame(rafId);
+      liveLoopRef.current = null;
       renderer.dispose();
       rendererRef.current = null;
     };
   }, []);
+
+  const offlineRenderBridge = useMemo<OfflineRenderBridge>(
+    () => ({
+      getRenderer: () => rendererRef.current,
+      getCanvas: () => canvasRef.current,
+      pauseLivePreview: () => liveLoopRef.current?.pause(),
+      resumeLivePreview: () => liveLoopRef.current?.resume(),
+    }),
+    []
+  );
 
   const handleEnsureAudioStarted = useCallback(async () => {
     const cfg = useStudioStore.getState().dspConfig;
@@ -179,6 +211,9 @@ function StudioWorkspace() {
   // Studio Keyboard Shortcuts (Space, H, F, 1–4, Escape)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // An offline render owns the canvas and audio: only its Cancel button may interrupt it
+      if (useStudioStore.getState().offlineRenderActive) return;
+
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -462,6 +497,7 @@ function StudioWorkspace() {
         forkTarget={forkTarget}
         onClearForkTarget={() => setForkTarget(null)}
         onSetExportLockResolution={handleSetExportLock}
+        offlineRenderBridge={offlineRenderBridge}
       />
     </div>
   );

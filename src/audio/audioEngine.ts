@@ -7,13 +7,10 @@ import type {
   TestSignalMode,
 } from '../types/studio';
 import {
-  computeLogarithmicBands,
-  computeSpectralFluxOnset,
-  computeStereoAndDynamics,
-  normalizeDbToUnit,
-  stepEnvelopeFollower,
-  type StereoDynamicsScratch,
-} from './dspMath';
+  ReactivityCore,
+  SPECTRUM_SMOOTHING_TIME_CONSTANT,
+  createTelemetryState,
+} from './reactivityCore';
 
 const WORKLET_MODULE_CODE = `
 class StudioMeterProcessor extends AudioWorkletProcessor {
@@ -135,6 +132,11 @@ export class StudioAudioEngine {
   private uploadedBlobUrl: string | null = null;
   private readonly waveformPeaks: Float32Array = new Float32Array(160);
 
+  // Loaded stem, kept so the offline renderer can analyse and encode the exact PCM
+  private sourceFile: File | null = null;
+  private decodedFileBuffer: AudioBuffer | null = null;
+  private decodePromise: Promise<AudioBuffer> | null = null;
+
   // Test Synth state
   private synthOutputGain: GainNode | null = null;
   private synthCleanupFns: Array<() => void> = [];
@@ -157,50 +159,14 @@ export class StudioAudioEngine {
   private readonly leftViews: FftViewMap;
   private readonly rightViews: FftViewMap;
 
-  private readonly prevMagBuffer: Float32Array = new Float32Array(2048);
-  private readonly fluxHistory: Float32Array = new Float32Array(42);
-  private readonly fluxCursor = { index: 0 };
-  private readonly rawBands: Float32Array = new Float32Array(6);
-  private readonly smoothedBands: Float32Array = new Float32Array(6);
-  private readonly dynamicsScratch: StereoDynamicsScratch = {
-    rms: 0,
-    peak: 0,
-    rmsDb: -96,
-    peakDb: -96,
-    stereoWidth: 0,
-  };
-  private readonly logNormLut: Float32Array = new Float32Array(1024);
+  // Band / onset / dynamics math shared with the offline renderer
+  private readonly reactivity: ReactivityCore = new ReactivityCore();
 
   // 1024 x 2 GPU texture upload buffers (Row 0: Spectrum [0..1], Row 1: Waveform [0..1])
-  public readonly audioTextureData: Float32Array = new Float32Array(1024 * 2);
-  public readonly audioTextureByteFallback: Uint8Array = new Uint8Array(1024 * 2);
+  public readonly audioTextureData: Float32Array = this.reactivity.audioTextureData;
+  public readonly audioTextureByteFallback: Uint8Array = this.reactivity.audioTextureByteFallback;
 
-  public readonly telemetry: LiveTelemetryState = {
-    uTime: 0,
-    uDeltaTime: 0.016,
-    uSub: 0,
-    uBass: 0,
-    uLowMid: 0,
-    uMid: 0,
-    uHighMid: 0,
-    uAir: 0,
-    uRms: 0,
-    uPeak: 0,
-    uBeatPulse: 0,
-    uStereoWidth: 0,
-    lfoSine: 0,
-    lfoSaw: 0,
-    rmsDb: -96,
-    peakDb: -96,
-    lufsApprox: -70,
-    clipHold: false,
-    clipTimestamp: 0,
-    fps: 60,
-    frameTimeMs: 16.6,
-    renderScale: 1,
-    gpuRenderer: 'WebGL2 Hardware Pipeline',
-    contextLost: false,
-  };
+  public readonly telemetry: LiveTelemetryState = createTelemetryState();
 
   private onStateCallbacks: Set<() => void> = new Set();
 
@@ -226,10 +192,6 @@ export class StudioAudioEngine {
       2048: this.maxRightBacking.subarray(0, 2048),
       4096: this.maxRightBacking.subarray(0, 4096),
     };
-
-    for (let x = 0; x < 1024; x++) {
-      this.logNormLut[x] = Math.pow(x / 1023, 2.1);
-    }
   }
 
   public subscribeState(cb: () => void): () => void {
@@ -305,7 +267,7 @@ export class StudioAudioEngine {
 
       this.applyFftSize(dspConfig.fftSize);
 
-      this.analyserMono.smoothingTimeConstant = 0.25;
+      this.analyserMono.smoothingTimeConstant = SPECTRUM_SMOOTHING_TIME_CONSTANT;
       this.analyserLeft.smoothingTimeConstant = 0.2;
       this.analyserRight.smoothingTimeConstant = 0.2;
 
@@ -522,28 +484,11 @@ export class StudioAudioEngine {
     this.mediaElementSource.connect(this.analysisBus);
     this.mediaElementSource.connect(this.playbackMonitorGain);
 
+    this.sourceFile = file;
+    // Eagerly decode moderate files for the transport waveform; larger stems are decoded
+    // on demand when an offline render is requested.
     if (file.size <= 45 * 1024 * 1024) {
-      file
-        .arrayBuffer()
-        .then((buf) => this.ctx?.decodeAudioData(buf.slice(0)))
-        .then((decoded) => {
-          if (!decoded) return;
-          const ch0 = decoded.getChannelData(0);
-          const buckets = this.waveformPeaks.length;
-          const step = Math.max(1, Math.floor(ch0.length / buckets));
-          for (let b = 0; b < buckets; b++) {
-            let max = 0;
-            const offset = b * step;
-            const limit = Math.min(ch0.length, offset + step);
-            for (let i = offset; i < limit; i += 4) {
-              const v = Math.abs(ch0[i]);
-              if (v > max) max = v;
-            }
-            this.waveformPeaks[b] = Math.min(1, max);
-          }
-          this.notifyState();
-        })
-        .catch(() => {});
+      this.decodeSourceFile(file).catch(() => {});
     }
 
     await audio.play();
@@ -556,8 +501,100 @@ export class StudioAudioEngine {
       this.isPlaying = true;
       this.notifyState();
     };
+    audio.ondurationchange = () => this.notifyState();
 
     this.notifyState();
+  }
+
+  /** True when a local stem is the active source, i.e. there is PCM the offline renderer can step through. */
+  public hasOfflineRenderableSource(): boolean {
+    return this.sourceType === 'file' && this.sourceFile !== null;
+  }
+
+  /** Duration of the active stem in seconds, or null while it is still unknown. */
+  public getSourceDurationSeconds(): number | null {
+    if (this.decodedFileBuffer) return this.decodedFileBuffer.duration;
+    const el = this.audioElement;
+    return el && Number.isFinite(el.duration) && el.duration > 0 ? el.duration : null;
+  }
+
+  /**
+   * Returns the active stem decoded to PCM (at the AudioContext sample rate), decoding it on
+   * first use. Resolves to null when the active source is not a local file.
+   */
+  public async getDecodedSourceBuffer(): Promise<AudioBuffer | null> {
+    if (this.sourceType !== 'file' || !this.sourceFile) return null;
+    if (this.decodedFileBuffer) return this.decodedFileBuffer;
+    return this.decodeSourceFile(this.sourceFile);
+  }
+
+  private decodeSourceFile(file: File): Promise<AudioBuffer> {
+    if (this.decodePromise) return this.decodePromise;
+    const ctx = this.ctx;
+    if (!ctx) return Promise.reject(new Error('Studio audio is not initialized.'));
+
+    const pending = file
+      .arrayBuffer()
+      .then((buf) => ctx.decodeAudioData(buf))
+      .then((decoded) => {
+        if (this.sourceFile === file) {
+          this.decodedFileBuffer = decoded;
+          this.writeWaveformPeaks(decoded);
+          this.notifyState();
+        }
+        return decoded;
+      });
+    this.decodePromise = pending;
+    // Let a later request retry if this decode fails
+    pending.catch(() => {
+      if (this.decodePromise === pending) this.decodePromise = null;
+    });
+    return pending;
+  }
+
+  private writeWaveformPeaks(decoded: AudioBuffer): void {
+    const ch0 = decoded.getChannelData(0);
+    const buckets = this.waveformPeaks.length;
+    const step = Math.max(1, Math.floor(ch0.length / buckets));
+    for (let b = 0; b < buckets; b++) {
+      let max = 0;
+      const offset = b * step;
+      const limit = Math.min(ch0.length, offset + step);
+      for (let i = offset; i < limit; i += 4) {
+        const v = Math.abs(ch0[i]);
+        if (v > max) max = v;
+      }
+      this.waveformPeaks[b] = Math.min(1, max);
+    }
+  }
+
+  /**
+   * Silences live playback for the duration of an offline render: pauses the stem and
+   * zeroes the monitor bus. Returns a function that restores the exact previous state
+   * (including the live-input feedback-protection mute, which is never lifted here).
+   */
+  public suspendPlaybackForOfflineRender(): () => void {
+    const ctx = this.ctx;
+    const monitor = this.playbackMonitorGain;
+    const el = this.audioElement;
+    const wasPlaying = el !== null && !el.paused;
+    if (el && wasPlaying) el.pause();
+
+    const previousGain = monitor ? monitor.gain.value : null;
+    if (ctx && monitor) {
+      monitor.gain.cancelScheduledValues(ctx.currentTime);
+      monitor.gain.setValueAtTime(0, ctx.currentTime);
+    }
+
+    return () => {
+      if (ctx && monitor && previousGain !== null && this.playbackMonitorGain === monitor) {
+        monitor.gain.cancelScheduledValues(ctx.currentTime);
+        monitor.gain.setValueAtTime(previousGain, ctx.currentTime);
+      }
+      if (wasPlaying && el && this.audioElement === el) {
+        el.play().catch(() => {});
+      }
+    };
   }
 
   public switchToTestSynth(mode: TestSignalMode): void {
@@ -885,6 +922,10 @@ export class StudioAudioEngine {
       this.mediaElementSource.disconnect();
       this.mediaElementSource = null;
     }
+    // Release the decoded PCM (can be hundreds of MB) once the stem is no longer active
+    this.sourceFile = null;
+    this.decodedFileBuffer = null;
+    this.decodePromise = null;
     this.isPlaying = false;
   }
 
@@ -899,10 +940,7 @@ export class StudioAudioEngine {
     strobeLimiter: boolean
   ): void {
     const t = this.telemetry;
-    t.uTime = elapsedSeconds;
-    t.uDeltaTime = dtSeconds;
-    t.lfoSine = 0.5 + 0.5 * Math.sin(elapsedSeconds * 1.8);
-    t.lfoSaw = (elapsedSeconds * 0.35) % 1;
+    this.reactivity.beginFrame(t, elapsedSeconds, dtSeconds);
 
     if (
       !this.ctx ||
@@ -911,24 +949,7 @@ export class StudioAudioEngine {
       !this.analyserRight ||
       this.ctx.state !== 'running'
     ) {
-      for (let b = 0; b < 6; b++) {
-        this.smoothedBands[b] = stepEnvelopeFollower(
-          this.smoothedBands[b],
-          0,
-          dtSeconds,
-          dspConfig.attackMs,
-          dspConfig.releaseMs
-        );
-      }
-      t.uSub = this.smoothedBands[0];
-      t.uBass = this.smoothedBands[1];
-      t.uLowMid = this.smoothedBands[2];
-      t.uMid = this.smoothedBands[3];
-      t.uHighMid = this.smoothedBands[4];
-      t.uAir = this.smoothedBands[5];
-      t.uRms *= 0.92;
-      t.uPeak *= 0.9;
-      t.uBeatPulse *= 0.88;
+      this.reactivity.decayToSilence(t, dtSeconds, dspConfig);
       return;
     }
 
@@ -937,60 +958,26 @@ export class StudioAudioEngine {
     const monoBuf = this.monoViews[fftSize];
     const leftBuf = this.leftViews[fftSize];
     const rightBuf = this.rightViews[fftSize];
-    const binLen = fftBuf.length;
 
     this.analyserMono.getFloatFrequencyData(fftBuf);
     this.analyserMono.getFloatTimeDomainData(monoBuf);
     this.analyserLeft.getFloatTimeDomainData(leftBuf);
     this.analyserRight.getFloatTimeDomainData(rightBuf);
 
-    computeLogarithmicBands(fftBuf, binLen, this.ctx.sampleRate, fftSize, this.rawBands);
-
-    for (let b = 0; b < 6; b++) {
-      this.smoothedBands[b] = stepEnvelopeFollower(
-        this.smoothedBands[b],
-        this.rawBands[b],
-        dtSeconds,
-        dspConfig.attackMs,
-        dspConfig.releaseMs
-      );
-    }
-
-    t.uSub = this.smoothedBands[0];
-    t.uBass = this.smoothedBands[1];
-    t.uLowMid = this.smoothedBands[2];
-    t.uMid = this.smoothedBands[3];
-    t.uHighMid = this.smoothedBands[4];
-    t.uAir = this.smoothedBands[5];
-
-    t.uBeatPulse = computeSpectralFluxOnset(
+    this.reactivity.process(
+      t,
       fftBuf,
-      binLen,
-      this.prevMagBuffer,
-      this.fluxHistory,
-      this.fluxCursor,
-      t.uBeatPulse,
+      monoBuf,
+      leftBuf,
+      rightBuf,
+      fftSize,
+      this.ctx.sampleRate,
       dtSeconds,
-      strobeLimiter
+      dspConfig,
+      strobeLimiter,
+      this.hasWorkletReadings ? this.workletPeak : -1,
+      this.hasWorkletReadings ? this.workletRms : -1
     );
-
-    const dyn = this.dynamicsScratch;
-    computeStereoAndDynamics(leftBuf, rightBuf, fftSize, dyn);
-
-    const instantPeak = this.hasWorkletReadings ? Math.max(dyn.peak, this.workletPeak) : dyn.peak;
-    const instantRms = this.hasWorkletReadings
-      ? Math.max(
-          dyn.rms,
-          Math.min(1, Math.max(0, (20 * Math.log10(Math.max(0.000015, this.workletRms)) + 60) / 56))
-        )
-      : dyn.rms;
-
-    t.uRms = stepEnvelopeFollower(t.uRms, instantRms, dtSeconds, 15, 160);
-    t.uPeak = stepEnvelopeFollower(t.uPeak, instantPeak, dtSeconds, 4, 220);
-    t.uStereoWidth = stepEnvelopeFollower(t.uStereoWidth, dyn.stereoWidth, dtSeconds, 35, 250);
-    t.rmsDb = dyn.rmsDb;
-    t.peakDb = instantPeak > 0.000015 ? Math.max(-96, 20 * Math.log10(instantPeak)) : -96;
-    t.lufsApprox = Math.max(-70, dyn.rmsDb - 0.691);
 
     const nowMs = performance.now();
     if (t.peakDb >= -0.3) {
@@ -998,23 +985,6 @@ export class StudioAudioEngine {
       t.clipTimestamp = nowMs;
     } else if (t.clipHold && nowMs - t.clipTimestamp > 2500) {
       t.clipHold = false;
-    }
-
-    const maxBinIndex = binLen - 1;
-    const maxTimeIndex = fftSize - 1;
-    for (let x = 0; x < 1024; x++) {
-      const binIdx = Math.min(maxBinIndex, Math.max(1, (this.logNormLut[x] * maxBinIndex) | 0));
-      const specVal = normalizeDbToUnit(fftBuf[binIdx]);
-
-      const timeIdx = ((x * maxTimeIndex) / 1023) | 0;
-      const rawWave = 0.5 + 0.5 * monoBuf[timeIdx];
-      const waveVal = rawWave < 0 ? 0 : rawWave > 1 ? 1 : rawWave;
-
-      this.audioTextureData[x] = specVal;
-      this.audioTextureData[1024 + x] = waveVal;
-
-      this.audioTextureByteFallback[x] = (specVal * 255 + 0.5) | 0;
-      this.audioTextureByteFallback[1024 + x] = (waveVal * 255 + 0.5) | 0;
     }
   }
 

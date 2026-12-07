@@ -25,6 +25,14 @@ interface CompiledSceneProgram {
   uniformLocations: Map<string, WebGLUniformLocation | null>;
 }
 
+interface OfflineSessionState {
+  width: number;
+  height: number;
+  savedScale: number;
+  savedDevicePixelRatio: number;
+  savedLockFixedResolution: boolean;
+}
+
 export class StudioWebGLRenderer {
   private canvas: HTMLCanvasElement;
   private gl: WebGL2RenderingContext | null = null;
@@ -53,6 +61,7 @@ export class StudioWebGLRenderer {
 
   private currentScale: number = 1.0;
   private lockFixedResolution: boolean = false;
+  private offlineSession: OfflineSessionState | null = null;
   private cachedCssWidth: number = 0;
   private cachedCssHeight: number = 0;
   private lastDevicePixelRatio: number = 1.0;
@@ -595,6 +604,8 @@ export class StudioWebGLRenderer {
       telemetry.contextLost = true;
       return;
     }
+    // An offline render owns the canvas and FBOs until endOfflineSession()
+    if (this.offlineSession) return;
     telemetry.contextLost = false;
 
     this.updateDynamicResolution(telemetry.uDeltaTime, telemetry);
@@ -612,6 +623,185 @@ export class StudioWebGLRenderer {
       this.resizeDirty = true;
     }
 
+    const rendered = this.executePipeline(
+      renderW,
+      renderH,
+      scene,
+      telemetry,
+      audioFloatTex,
+      audioByteTex,
+      baseUniforms,
+      modulations,
+      postProcess
+    );
+    if (rendered) {
+      this.serviceThumbnailRequest();
+    }
+  }
+
+  /**
+   * Starts a fixed-size offline render: freezes dynamic resolution, resizes the canvas
+   * backbuffer to width x height at DPR 1, and rebuilds the ping-pong FBOs and the
+   * Dual-Kawase bloom mip chain at that size. Live renderFrame() calls are ignored until
+   * endOfflineSession(). Returns false when the GPU resources could not be created.
+   */
+  public beginOfflineSession(width: number, height: number): boolean {
+    const gl = this.gl;
+    if (!gl || this.isContextCurrentlyLost || gl.isContextLost() || this.offlineSession) {
+      return false;
+    }
+
+    this.offlineSession = {
+      width,
+      height,
+      savedScale: this.currentScale,
+      savedDevicePixelRatio: this.lastDevicePixelRatio,
+      savedLockFixedResolution: this.lockFixedResolution,
+    };
+    this.lockFixedResolution = true;
+    this.currentScale = 1;
+
+    this.canvas.width = width;
+    this.canvas.height = height;
+    this.destroyAllFbos();
+    this.resizeDirty = true;
+    this.ensureFramebuffers(width, height);
+
+    if (!this.hasCompleteFramebuffers()) {
+      this.endOfflineSession();
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Clears all feedback state (ping-pong history, bloom chain, backbuffer) and restarts the
+   * ping-pong cycle, so frame 0 of every offline render starts from the same GPU state.
+   */
+  public resetOfflineFeedback(): void {
+    const gl = this.gl;
+    if (!gl || gl.isContextLost() || !this.offlineSession) return;
+    this.clearFboTarget(this.fboPing);
+    this.clearFboTarget(this.fboPong);
+    this.clearFboTarget(this.fboBloomHalf);
+    this.clearFboTarget(this.fboBloomQuarter);
+    this.clearFboTarget(this.fboBloomEighth);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, this.offlineSession.width, this.offlineSession.height);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    this.pingIndex = 0;
+  }
+
+  /**
+   * Renders one offline frame into the canvas backbuffer at the session size, with no dynamic
+   * resolution or wall-clock dependence. The caller must capture the canvas in the same task
+   * (before yielding to the event loop), while the drawing buffer still holds this frame.
+   * Returns false if the context is lost or the pipeline is incomplete.
+   */
+  public renderOfflineFrame(
+    scene: ShaderSceneModule,
+    telemetry: LiveTelemetryState,
+    audioFloatTex: Float32Array,
+    audioByteTex: Uint8Array,
+    baseUniforms: Record<string, number | number[]>,
+    modulations: ModulationRoute[],
+    postProcess: PostProcessConfig
+  ): boolean {
+    const gl = this.gl;
+    const session = this.offlineSession;
+    if (!gl || !session || this.isContextCurrentlyLost || gl.isContextLost()) {
+      telemetry.contextLost = true;
+      return false;
+    }
+    telemetry.contextLost = false;
+    if (this.canvas.width !== session.width || this.canvas.height !== session.height) {
+      this.canvas.width = session.width;
+      this.canvas.height = session.height;
+    }
+    return this.executePipeline(
+      session.width,
+      session.height,
+      scene,
+      telemetry,
+      audioFloatTex,
+      audioByteTex,
+      baseUniforms,
+      modulations,
+      postProcess
+    );
+  }
+
+  /**
+   * Ends an offline render: restores the original DPR scale and dynamic-resolution lock,
+   * resets the DRS history so the render's wall-clock gap is not mistaken for a slow frame,
+   * and rebuilds the live-sized backbuffer and FBOs immediately.
+   */
+  public endOfflineSession(): void {
+    const session = this.offlineSession;
+    if (!session) return;
+    this.offlineSession = null;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
+    this.currentScale =
+      Math.abs(dpr - session.savedDevicePixelRatio) > 0.01 ? dpr : session.savedScale;
+    this.lastDevicePixelRatio = dpr;
+    this.lockFixedResolution = session.savedLockFixedResolution;
+    this.fpsSamples.fill(0);
+    this.fpsCursor = 0;
+    this.drsCooldown = 0;
+
+    this.destroyAllFbos();
+    this.measureCanvasCssBox();
+    this.resizeDirty = true;
+    const w = Math.max(64, Math.floor(this.cachedCssWidth * this.currentScale));
+    const h = Math.max(64, Math.floor(this.cachedCssHeight * this.currentScale));
+    this.canvas.width = w;
+    this.canvas.height = h;
+    this.ensureFramebuffers(w, h);
+  }
+
+  public isOfflineSessionActive(): boolean {
+    return this.offlineSession !== null;
+  }
+
+  private hasCompleteFramebuffers(): boolean {
+    return Boolean(
+      this.fboPing &&
+        this.fboPong &&
+        this.fboBloomHalf &&
+        this.fboBloomQuarter &&
+        this.fboBloomEighth
+    );
+  }
+
+  private clearFboTarget(target: FboTarget | null): void {
+    const gl = this.gl;
+    if (!gl || !target) return;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
+    gl.viewport(0, 0, target.width, target.height);
+    gl.clearColor(0.035, 0.035, 0.045, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+  }
+
+  /**
+   * Shared multi-pass pipeline (scene -> ping-pong FBO -> Dual-Kawase bloom -> ACES composite)
+   * used by both the live loop and the offline renderer, so exports match the preview.
+   * Strictly zero per-frame heap allocations.
+   */
+  private executePipeline(
+    renderW: number,
+    renderH: number,
+    scene: ShaderSceneModule,
+    telemetry: LiveTelemetryState,
+    audioFloatTex: Float32Array,
+    audioByteTex: Uint8Array,
+    baseUniforms: Record<string, number | number[]>,
+    modulations: ModulationRoute[],
+    postProcess: PostProcessConfig
+  ): boolean {
+    const gl = this.gl;
+    if (!gl) return false;
+
     this.ensureFramebuffers(renderW, renderH);
     const sceneProg = this.ensureSceneCompiled(scene);
     if (
@@ -625,7 +815,7 @@ export class StudioWebGLRenderer {
       !this.bloomDownProgram ||
       !this.bloomUpProgram
     ) {
-      return;
+      return false;
     }
 
     // Evaluate Patch Matrix modulations into pre-seeded scalar table in place
@@ -834,7 +1024,10 @@ export class StudioWebGLRenderer {
 
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.bindVertexArray(null);
+    return true;
+  }
 
+  private serviceThumbnailRequest(): void {
     // On-demand thumbnail snapshot (only runs when user opens Save Modal)
     if (this.pendingThumbnailResolve) {
       const resolve = this.pendingThumbnailResolve;
