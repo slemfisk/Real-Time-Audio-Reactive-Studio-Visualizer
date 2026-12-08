@@ -1,16 +1,22 @@
 import type {
   LiveTelemetryState,
   ModulationRoute,
+  OverlayConfig,
   PostProcessConfig,
   ShaderSceneModule,
 } from '../types/studio';
 import { evaluateModulationCurve } from '../audio/dspMath';
+import type { TimelineFrame } from '../audio/timelineEvaluator';
+import type { LiveMacroLayer } from '../midi/liveMidiMacros';
+import { COLOR_GRADE_INDEX } from '../shared/postFx';
+import { OverlayCompositor } from './overlayCompositor';
 import {
   BLOOM_DOWNSAMPLE_FRAGMENT,
   BLOOM_UPSAMPLE_FRAGMENT,
   COMPOSITE_GRADING_FRAGMENT,
   FULLSCREEN_VERTEX_SHADER,
   LOOP_BLEND_FRAGMENT,
+  OVERLAY_FRAGMENT,
   SHADER_SCENES,
 } from './shaders';
 
@@ -51,6 +57,12 @@ interface LoopBlendResources {
   leadPing: FboTarget;
   leadPong: FboTarget;
   leadPingIndex: number;
+  /** Feedback-slot state of the lead-in pipeline, swapped in with its ping-pong pair. */
+  leadSceneId: string | null;
+  leadBPing: FboTarget | null;
+  leadBPong: FboTarget | null;
+  leadBPingIndex: number;
+  leadSecondarySceneId: string | null;
   mainTarget: FboTarget;
   leadTarget: FboTarget;
 }
@@ -65,6 +77,11 @@ interface OfflineSessionState {
 
 // Live preview frame guide: bars match the studio background, the hairline is just visible on it
 const GUIDE_BAR_RGB = [0.035, 0.035, 0.043] as const;
+// Live macro indices (TIMELINE_MACRO_IDS order)
+const MACRO_REACTIVITY_INDEX = 0;
+const MACRO_BLOOM_INDEX = 1;
+const MACRO_GEOMETRY_INDEX = 2;
+const MACRO_GRADE_INDEX = 3;
 const GUIDE_LINE_RGB = [0.2, 0.21, 0.24] as const;
 
 export class StudioWebGLRenderer {
@@ -87,6 +104,14 @@ export class StudioWebGLRenderer {
   private bloomUpProgram: CompiledSceneProgram | null = null;
   private compositeProgram: CompiledSceneProgram | null = null;
   private loopBlendProgram: CompiledSceneProgram | null = null;
+  private overlayProgram: CompiledSceneProgram | null = null;
+  /** Title / artist / HUD / logo layer: one offscreen canvas and one texture, reused. */
+  private readonly overlayCompositor = new OverlayCompositor();
+  /** HUD readout for the next overlay draw: stem time (offline: startSec + i / 60) and BPM. */
+  private overlayTimeSec: number = 0;
+  private overlayBpm: number | null = null;
+  /** Real-time capture records the live canvas, so Export Only overlays must show in it. */
+  private realtimeCaptureActive: boolean = false;
 
   // Ping-Pong feedback FBOs + 3-level Dual-Kawase Bloom mip chain
   private fboPing: FboTarget | null = null;
@@ -95,6 +120,20 @@ export class StudioWebGLRenderer {
   private fboBloomQuarter: FboTarget | null = null;
   private fboBloomEighth: FboTarget | null = null;
   private pingIndex: number = 0;
+  /** Scene whose history the ping-pong pair holds; null = cleared. A change starts it fresh. */
+  private primarySceneId: string | null = null;
+  // Secondary feedback pair: the incoming scene of a timeline crossfade, with its own history
+  // from a clean start, so neither scene ever reads the other's frames through uPrevFrame
+  private fboBPing: FboTarget | null = null;
+  private fboBPong: FboTarget | null = null;
+  private bPingIndex: number = 0;
+  private secondarySceneId: string | null = null;
+  /** Scene-resolution target the two scenes of a crossfade are mixed into, before bloom. */
+  private fboSceneMix: FboTarget | null = null;
+  /** Timeline state for the next frame(s); null renders the patch as is. */
+  private timelineFrame: TimelineFrame | null = null;
+  /** Live performance layer (MIDI). Read by live frames only: never during an offline session. */
+  private liveMacros: LiveMacroLayer | null = null;
 
   private currentScale: number = 1.0;
   private lockFixedResolution: boolean = false;
@@ -109,9 +148,6 @@ export class StudioWebGLRenderer {
   private cachedCssHeight: number = 0;
   private lastDevicePixelRatio: number = 1.0;
   private resizeDirty: boolean = true;
-
-  /** Scene drawn by the last live frame; a change clears the feedback history. */
-  private lastLiveSceneId: string | null = null;
 
   /** Width / height of the export frame previewed in the live canvas; 0 when the guide is off. */
   private previewFrameAspect: number = 0;
@@ -178,6 +214,8 @@ export class StudioWebGLRenderer {
       this.bloomUpProgram = null;
       this.compositeProgram = null;
       this.loopBlendProgram = null;
+      this.overlayProgram = null;
+      this.overlayCompositor.onContextLost();
       this.loopBlend = null;
       this.compositeTargetFbo = null;
       this.fboPing = null;
@@ -185,6 +223,11 @@ export class StudioWebGLRenderer {
       this.fboBloomHalf = null;
       this.fboBloomQuarter = null;
       this.fboBloomEighth = null;
+      this.fboBPing = null;
+      this.fboBPong = null;
+      this.fboSceneMix = null;
+      this.primarySceneId = null;
+      this.secondarySceneId = null;
       this.audioTex = null;
       this.uboBuffer = null;
       this.dummyVao = null;
@@ -256,6 +299,52 @@ export class StudioWebGLRenderer {
     if (next === this.previewFrameAspect) return;
     this.previewFrameAspect = next;
     this.resizeDirty = true;
+  }
+
+  /** Logo for the branding overlay (decoded and closed by its owner), or null. */
+  public setOverlayLogo(logo: ImageBitmap | null): void {
+    this.overlayCompositor.setLogo(logo);
+  }
+
+  /**
+   * HUD readout for the next frame: the stem position in seconds and the tempo (null: unknown).
+   * Offline renders pass the exact frame time startSec + i / 60. Allocation-free.
+   */
+  public setOverlayFrameInfo(timeSec: number, bpm: number | null): void {
+    this.overlayTimeSec = timeSec;
+    this.overlayBpm = bpm;
+  }
+
+  /** Real-time capture records the live canvas: overlays marked Export Only show while it runs. */
+  public setRealtimeCaptureActive(active: boolean): void {
+    this.realtimeCaptureActive = active;
+  }
+
+  /**
+   * Draws the branding / HUD overlay over the finished (graded) frame at (x, y, w, h) of the
+   * backbuffer: premultiplied alpha, blendFunc(ONE, ONE_MINUS_SRC_ALPHA). It runs after the
+   * composite and after the seamless-loop blend, so text and logos are never graded or
+   * crossfaded, and a running HUD timecode steps once per encoded frame.
+   */
+  private drawOverlay(x: number, y: number, w: number, h: number, overlay: OverlayConfig): void {
+    const gl = this.gl;
+    const prog = this.overlayProgram;
+    if (!gl || !prog || !overlay.enabled) return;
+    if (!this.overlayCompositor.prepare(gl, overlay, w, h, this.overlayTimeSec, this.overlayBpm)) {
+      return;
+    }
+    gl.bindVertexArray(this.dummyVao);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(x, y, w, h);
+    gl.useProgram(prog.program);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.overlayCompositor.getTexture());
+    gl.uniform1i(prog.uniformLocations.get('uOverlayTex') ?? null, 0);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.disable(gl.BLEND);
+    gl.bindVertexArray(null);
   }
 
   /** Places the live scene viewport inside a canvasW x canvasH backbuffer. */
@@ -380,6 +469,8 @@ export class StudioWebGLRenderer {
         'uGrainAmount',
         'uBeatPulse',
         'uStrobeLimiter',
+        'uColorGrade',
+        'uGradeIntensity',
       ]
     );
     this.loopBlendProgram = this.compileProgram(FULLSCREEN_VERTEX_SHADER, LOOP_BLEND_FRAGMENT, [
@@ -387,6 +478,11 @@ export class StudioWebGLRenderer {
       'uLeadTex',
       'uMix',
     ]);
+    if (this.overlayProgram) gl.deleteProgram(this.overlayProgram.program);
+    this.overlayProgram = this.compileProgram(FULLSCREEN_VERTEX_SHADER, OVERLAY_FRAGMENT, [
+      'uOverlayTex',
+    ]);
+    this.overlayCompositor.initGL(gl);
 
     for (let i = 0; i < SHADER_SCENES.length; i++) {
       this.ensureSceneCompiled(SHADER_SCENES[i]);
@@ -581,11 +677,111 @@ export class StudioWebGLRenderer {
     this.destroyFbo(this.fboBloomHalf);
     this.destroyFbo(this.fboBloomQuarter);
     this.destroyFbo(this.fboBloomEighth);
+    this.destroyFbo(this.fboBPing);
+    this.destroyFbo(this.fboBPong);
+    this.destroyFbo(this.fboSceneMix);
     this.fboPing = null;
     this.fboPong = null;
     this.fboBloomHalf = null;
     this.fboBloomQuarter = null;
     this.fboBloomEighth = null;
+    this.fboBPing = null;
+    this.fboBPong = null;
+    this.fboSceneMix = null;
+    this.primarySceneId = null;
+    this.secondarySceneId = null;
+  }
+
+  /**
+   * Allocates the crossfade's secondary feedback pair and mix target at the primary pair's size
+   * (on first use, or after a resize). Returns false if the GPU could not provide them.
+   */
+  private ensureSecondaryTargets(): boolean {
+    const ping = this.fboPing;
+    if (!ping) return false;
+    const w = ping.width;
+    const h = ping.height;
+    const fits = (t: FboTarget | null) => t !== null && t.width === w && t.height === h;
+    if (!fits(this.fboBPing) || !fits(this.fboBPong)) {
+      this.destroyFbo(this.fboBPing);
+      this.destroyFbo(this.fboBPong);
+      this.fboBPing = this.createFboTarget(w, h);
+      this.fboBPong = this.createFboTarget(w, h);
+      this.bPingIndex = 0;
+      this.secondarySceneId = null;
+    }
+    if (!fits(this.fboSceneMix)) {
+      this.destroyFbo(this.fboSceneMix);
+      this.fboSceneMix = this.createFboTarget(w, h);
+    }
+    return Boolean(this.fboBPing && this.fboBPong && this.fboSceneMix);
+  }
+
+  /**
+   * Keeps each feedback pair's history tied to one scene:
+   * - sceneA differs from the primary pair's scene: if it is the scene the secondary pair was
+   *   just crossfading in, the pairs swap (the fade finished; its history carries on unbroken),
+   *   otherwise the primary pair is cleared (a hard cut starts from a clean history);
+   * - a crossfade's sceneB gets the secondary pair, cleared when it starts.
+   * Returns false when sceneB cannot be drawn (no GPU memory): the frame then shows sceneA.
+   */
+  private syncFeedbackSlots(sceneAId: string, sceneBId: string | null): boolean {
+    if (this.primarySceneId !== sceneAId) {
+      if (this.secondarySceneId === sceneAId && this.fboBPing && this.fboBPong && this.fboPing && this.fboPong) {
+        const ping = this.fboPing;
+        const pong = this.fboPong;
+        const index = this.pingIndex;
+        this.fboPing = this.fboBPing;
+        this.fboPong = this.fboBPong;
+        this.pingIndex = this.bPingIndex;
+        this.fboBPing = ping;
+        this.fboBPong = pong;
+        this.bPingIndex = index;
+      } else {
+        this.clearFboTarget(this.fboPing);
+        this.clearFboTarget(this.fboPong);
+        this.pingIndex = 0;
+      }
+      this.primarySceneId = sceneAId;
+      this.secondarySceneId = null;
+    }
+    if (sceneBId === null) {
+      this.secondarySceneId = null;
+      return true;
+    }
+    if (!this.ensureSecondaryTargets()) {
+      this.secondarySceneId = null;
+      return false;
+    }
+    if (this.secondarySceneId !== sceneBId) {
+      this.clearFboTarget(this.fboBPing);
+      this.clearFboTarget(this.fboBPong);
+      this.bPingIndex = 0;
+      this.secondarySceneId = sceneBId;
+    }
+    return true;
+  }
+
+  /**
+   * Timeline state for the following frames (live: once per frame; offline: before each
+   * pipeline's frame). Holds a reference, so the caller's reused frame object is read in place.
+   */
+  public setTimelineFrame(frame: TimelineFrame | null): void {
+    this.timelineFrame = frame;
+  }
+
+  /**
+   * Live controller values (MIDI) applied on top of the patch and timeline: multipliers for
+   * reactivity / geometry, overrides for bloom, grade and route depths. Ignored while an offline
+   * session runs, so exports always render the patch itself.
+   */
+  public setLiveMacros(layer: LiveMacroLayer | null): void {
+    this.liveMacros = layer;
+  }
+
+  /** Compiles scene programs ahead of time, so a timeline cue never stalls on a shader build. */
+  public prepareScenes(scenes: readonly ShaderSceneModule[]): void {
+    for (let i = 0; i < scenes.length; i++) this.ensureSceneCompiled(scenes[i]);
   }
 
   private ensureFramebuffers(targetWidth: number, targetHeight: number): void {
@@ -694,6 +890,8 @@ export class StudioWebGLRenderer {
         return t.uPeak;
       case 'uBeatPulse':
         return t.uBeatPulse;
+      case 'uTransient':
+        return t.uTransient;
       case 'uStereoWidth':
         return t.uStereoWidth;
       case 'lfoSine':
@@ -745,13 +943,8 @@ export class StudioWebGLRenderer {
     this.layoutPreviewFrame(canvasW, canvasH);
 
     // A new scene must not read the previous scene's frames through uPrevFrame: with high
-    // feedback (Phosphor 0.8) the old scene stayed visible under the new one for ~0.5 s
-    if (scene.id !== this.lastLiveSceneId) {
-      this.lastLiveSceneId = scene.id;
-      this.clearFboTarget(this.fboPing);
-      this.clearFboTarget(this.fboPong);
-      this.pingIndex = 0;
-    }
+    // feedback (Phosphor 0.8) the old scene stayed visible under the new one for ~0.5 s.
+    // executePipeline clears (or, after a timeline crossfade, swaps) the history on a change.
     const rendered = this.executePipeline(
       this.frameW,
       this.frameH,
@@ -766,8 +959,13 @@ export class StudioWebGLRenderer {
       postProcess
     );
     if (rendered) {
-      this.drawFrameGuide(canvasW, canvasH);
+      // Patch thumbnails show the scene, not the branding drawn over it
       this.serviceThumbnailRequest();
+      const overlay = postProcess.overlay;
+      if (overlay.enabled && (!overlay.exportOnly || this.realtimeCaptureActive)) {
+        this.drawOverlay(this.frameX, this.frameY, this.frameW, this.frameH, overlay);
+      }
+      this.drawFrameGuide(canvasW, canvasH);
     }
   }
 
@@ -874,7 +1072,18 @@ export class StudioWebGLRenderer {
         this.endOfflineSession();
         return false;
       }
-      this.loopBlend = { leadPing, leadPong, leadPingIndex: 0, mainTarget, leadTarget };
+      this.loopBlend = {
+        leadPing,
+        leadPong,
+        leadPingIndex: 0,
+        leadSceneId: null,
+        leadBPing: null,
+        leadBPong: null,
+        leadBPingIndex: 0,
+        leadSecondarySceneId: null,
+        mainTarget,
+        leadTarget,
+      };
     }
     return true;
   }
@@ -893,6 +1102,19 @@ export class StudioWebGLRenderer {
     this.destroyFbo(loop.leadPong);
     this.destroyFbo(loop.mainTarget);
     this.destroyFbo(loop.leadTarget);
+    this.destroyFbo(loop.leadBPing);
+    this.destroyFbo(loop.leadBPong);
+  }
+
+  /**
+   * Live preview only: forgets which scene owns each feedback pair, so the next frame clears
+   * both pairs before drawing (see syncFeedbackSlots). Called when a preset loads, so a new look
+   * starts from black even when it keeps the same scene. No allocation, no GL work here.
+   */
+  public resetLiveFeedback(): void {
+    if (this.offlineSession) return;
+    this.primarySceneId = null;
+    this.secondarySceneId = null;
   }
 
   /**
@@ -914,7 +1136,12 @@ export class StudioWebGLRenderer {
       this.clearFboTarget(loop.mainTarget);
       this.clearFboTarget(loop.leadTarget);
       loop.leadPingIndex = 0;
+      loop.leadSceneId = null;
+      loop.leadSecondarySceneId = null;
     }
+    // Every pass starts with no scene history: the first frame claims the pairs afresh
+    this.primarySceneId = null;
+    this.secondarySceneId = null;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, this.offlineSession.width, this.offlineSession.height);
     gl.clear(gl.COLOR_BUFFER_BIT);
@@ -965,7 +1192,7 @@ export class StudioWebGLRenderer {
     const swapLead = pipeline === 'lead';
     if (swapLead) this.swapLeadFeedback(loop!);
     try {
-      return this.executePipeline(
+      const rendered = this.executePipeline(
         session.width,
         session.height,
         0,
@@ -978,6 +1205,11 @@ export class StudioWebGLRenderer {
         modulations,
         postProcess
       );
+      // Only a finished frame gets the overlay; loop targets get it after the blend
+      if (rendered && output === 'canvas') {
+        this.drawOverlay(0, 0, session.width, session.height, postProcess.overlay);
+      }
+      return rendered;
     } finally {
       if (swapLead) this.swapLeadFeedback(loop!);
       this.skipPostPasses = false;
@@ -989,20 +1221,36 @@ export class StudioWebGLRenderer {
     const ping = this.fboPing;
     const pong = this.fboPong;
     const index = this.pingIndex;
+    const sceneId = this.primarySceneId;
+    const bPing = this.fboBPing;
+    const bPong = this.fboBPong;
+    const bIndex = this.bPingIndex;
+    const bSceneId = this.secondarySceneId;
     this.fboPing = loop.leadPing;
     this.fboPong = loop.leadPong;
     this.pingIndex = loop.leadPingIndex;
+    this.primarySceneId = loop.leadSceneId;
+    this.fboBPing = loop.leadBPing;
+    this.fboBPong = loop.leadBPong;
+    this.bPingIndex = loop.leadBPingIndex;
+    this.secondarySceneId = loop.leadSecondarySceneId;
     loop.leadPing = ping!;
     loop.leadPong = pong!;
     loop.leadPingIndex = index;
+    loop.leadSceneId = sceneId;
+    loop.leadBPing = bPing;
+    loop.leadBPong = bPong;
+    loop.leadBPingIndex = bIndex;
+    loop.leadSecondarySceneId = bSceneId;
   }
 
   /**
    * Seamless loop: draws mix(loopMain, loopLead, weight) into the canvas backbuffer, after both
    * targets were rendered for this frame. weight 1 at the last frame shows only the lead-in
-   * frame that directly precedes frame 0, so the clip wraps without a cut.
+   * frame that directly precedes frame 0, so the clip wraps without a cut. The overlay is drawn
+   * once over the blended frame, so static text and logos never ghost.
    */
-  public composeOfflineLoopBlend(weight: number): boolean {
+  public composeOfflineLoopBlend(weight: number, overlay: OverlayConfig): boolean {
     const gl = this.gl;
     const session = this.offlineSession;
     const loop = this.loopBlend;
@@ -1023,6 +1271,7 @@ export class StudioWebGLRenderer {
     gl.uniform1f(prog.uniformLocations.get('uMix') ?? null, weight < 0 ? 0 : weight > 1 ? 1 : weight);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.bindVertexArray(null);
+    this.drawOverlay(0, 0, session.width, session.height, overlay);
     return true;
   }
 
@@ -1035,6 +1284,7 @@ export class StudioWebGLRenderer {
     const session = this.offlineSession;
     if (!session) return;
     this.offlineSession = null;
+    this.timelineFrame = null;
     this.destroyLoopBlend();
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
@@ -1103,7 +1353,11 @@ export class StudioWebGLRenderer {
     if (!gl) return false;
 
     this.ensureFramebuffers(renderW, renderH);
-    const sceneProg = this.ensureSceneCompiled(scene);
+    // Timeline: the scene(s) to draw this frame. During a crossfade sceneA is the outgoing
+    // scene and sceneB the incoming one, each with its own feedback history.
+    const tl = this.timelineFrame;
+    const sceneA = tl ? tl.sceneA : scene;
+    const sceneProg = this.ensureSceneCompiled(sceneA);
     if (
       !sceneProg ||
       !this.fboPing ||
@@ -1117,32 +1371,10 @@ export class StudioWebGLRenderer {
     ) {
       return false;
     }
-
-    // Evaluate Patch Matrix modulations into pre-seeded scalar table in place
-    const params = scene.parameters;
-    for (let i = 0; i < params.length; i++) {
-      const param = params[i];
-      if (param.type === 'float') {
-        const raw = baseUniforms[param.key];
-        this.evaluatedScalars[param.key] =
-          typeof raw === 'number' ? raw : (param.defaultValue as number);
-      }
-    }
-    this.evaluatedScalars['uBloomIntensity'] = postProcess.bloomIntensity;
-    this.evaluatedScalars['uChromaticAberration'] = postProcess.chromaticAberration;
-    this.evaluatedScalars['uFeedbackMix'] =
-      typeof baseUniforms['uFeedbackMix'] === 'number'
-        ? (baseUniforms['uFeedbackMix'] as number)
-        : postProcess.feedbackDecay;
-
-    for (let m = 0; m < modulations.length; m++) {
-      const route = modulations[m];
-      const srcVal = this.resolveSourceValue(route.source, telemetry);
-      const shaped = evaluateModulationCurve(srcVal, route.sensitivity, route.curve);
-      if (this.evaluatedScalars[route.target] !== undefined) {
-        this.evaluatedScalars[route.target] += shaped * route.amount;
-      }
-    }
+    let sceneB = tl && tl.sceneB && tl.mix > 0 ? tl.sceneB : null;
+    const sceneProgB = sceneB ? this.ensureSceneCompiled(sceneB) : null;
+    if (!sceneProgB || !this.loopBlendProgram) sceneB = null;
+    if (!this.syncFeedbackSlots(sceneA.id, sceneB ? sceneB.id : null)) sceneB = null;
 
     // Pass 1: Upload 1024x2 Audio Texture + std140 StudioAudioUBO
     gl.bindTexture(gl.TEXTURE_2D, this.audioTex);
@@ -1176,47 +1408,56 @@ export class StudioWebGLRenderer {
     gl.bufferSubData(gl.UNIFORM_BUFFER, 0, ubo);
     gl.bindBuffer(gl.UNIFORM_BUFFER, null);
 
-    // Pass 2: Generative Scene + Ping-Pong FBO Feedback
-    const readFbo = this.pingIndex === 0 ? this.fboPing : this.fboPong;
-    const writeFbo = this.pingIndex === 0 ? this.fboPong : this.fboPing;
-    this.pingIndex = 1 - this.pingIndex;
-
+    // Pass 2: Generative Scene(s) + Ping-Pong FBO Feedback. The incoming scene is drawn first so
+    // the evaluated scalars left behind (bloom, CA) are the main scene's.
     gl.bindVertexArray(this.dummyVao);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, writeFbo.fbo);
-    gl.viewport(0, 0, writeFbo.width, writeFbo.height);
-    gl.useProgram(sceneProg.program);
+    let sceneOut: FboTarget;
+    if (sceneB && sceneProgB && this.fboBPing && this.fboBPong) {
+      const readB = this.bPingIndex === 0 ? this.fboBPing : this.fboBPong;
+      const writeB = this.bPingIndex === 0 ? this.fboBPong : this.fboBPing;
+      this.bPingIndex = 1 - this.bPingIndex;
+      this.evaluateSceneScalars(sceneB, telemetry, baseUniforms, modulations, postProcess);
+      this.drawScenePass(sceneB, sceneProgB, readB, writeB, baseUniforms);
 
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.audioTex);
-    gl.uniform1i(sceneProg.uniformLocations.get('uAudioTex') ?? null, 0);
+      const readA = this.pingIndex === 0 ? this.fboPing : this.fboPong;
+      const writeA = this.pingIndex === 0 ? this.fboPong : this.fboPing;
+      this.pingIndex = 1 - this.pingIndex;
+      this.evaluateSceneScalars(sceneA, telemetry, baseUniforms, modulations, postProcess);
+      this.drawScenePass(sceneA, sceneProg, readA, writeA, baseUniforms);
 
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, readFbo.tex);
-    gl.uniform1i(sceneProg.uniformLocations.get('uPrevFrame') ?? null, 1);
-
-    for (let i = 0; i < params.length; i++) {
-      const param = params[i];
-      const loc = sceneProg.uniformLocations.get(param.key) ?? null;
-      if (!loc) continue;
-      if (param.type === 'color') {
-        const val =
-          (baseUniforms[param.key] as number[] | undefined) || (param.defaultValue as number[]);
-        gl.uniform3f(loc, val[0] ?? 0, val[1] ?? 0, val[2] ?? 0);
-      } else {
-        const min = param.min ?? -2;
-        const max = param.max ?? 2;
-        const rawEval = this.evaluatedScalars[param.key] ?? 0;
-        const clamped = rawEval < min ? min : rawEval > max ? max : rawEval;
-        gl.uniform1f(loc, clamped);
+      if (this.skipPostPasses) {
+        // Warm-up frame: both histories advance; nothing is shown or encoded
+        gl.bindVertexArray(null);
+        return true;
       }
-    }
-
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-
-    if (this.skipPostPasses) {
-      // Warm-up frame: only the feedback history matters, nothing is shown or encoded
-      gl.bindVertexArray(null);
-      return true;
+      // Crossfade before bloom, so the two scenes share one bloom and grade
+      const mixTarget = this.fboSceneMix!;
+      const blend = this.loopBlendProgram!;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, mixTarget.fbo);
+      gl.viewport(0, 0, mixTarget.width, mixTarget.height);
+      gl.useProgram(blend.program);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, writeA.tex);
+      gl.uniform1i(blend.uniformLocations.get('uMainTex') ?? null, 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, writeB.tex);
+      gl.uniform1i(blend.uniformLocations.get('uLeadTex') ?? null, 1);
+      const w = tl!.mix;
+      gl.uniform1f(blend.uniformLocations.get('uMix') ?? null, w < 0 ? 0 : w > 1 ? 1 : w);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      sceneOut = mixTarget;
+    } else {
+      const readFbo = this.pingIndex === 0 ? this.fboPing : this.fboPong;
+      const writeFbo = this.pingIndex === 0 ? this.fboPong : this.fboPing;
+      this.pingIndex = 1 - this.pingIndex;
+      this.evaluateSceneScalars(sceneA, telemetry, baseUniforms, modulations, postProcess);
+      this.drawScenePass(sceneA, sceneProg, readFbo, writeFbo, baseUniforms);
+      if (this.skipPostPasses) {
+        // Warm-up frame: only the feedback history matters, nothing is shown or encoded
+        gl.bindVertexArray(null);
+        return true;
+      }
+      sceneOut = writeFbo;
     }
 
     // Pass 3a: Dual-Kawase 3-Level Bloom Downsample Chain (Full -> 1/2 -> 1/4 -> 1/8)
@@ -1227,11 +1468,11 @@ export class StudioWebGLRenderer {
     // Full -> Half
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboBloomHalf.fbo);
     gl.viewport(0, 0, this.fboBloomHalf.width, this.fboBloomHalf.height);
-    gl.bindTexture(gl.TEXTURE_2D, writeFbo.tex);
+    gl.bindTexture(gl.TEXTURE_2D, sceneOut.tex);
     gl.uniform2f(
       this.bloomDownProgram.uniformLocations.get('uTexelSize') ?? null,
-      1 / writeFbo.width,
-      1 / writeFbo.height
+      1 / sceneOut.width,
+      1 / sceneOut.height
     );
     gl.uniform1f(
       this.bloomDownProgram.uniformLocations.get('uThreshold') ?? null,
@@ -1294,7 +1535,7 @@ export class StudioWebGLRenderer {
     gl.useProgram(this.compositeProgram.program);
 
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, writeFbo.tex);
+    gl.bindTexture(gl.TEXTURE_2D, sceneOut.tex);
     gl.uniform1i(this.compositeProgram.uniformLocations.get('uSceneTex') ?? null, 0);
 
     gl.activeTexture(gl.TEXTURE1);
@@ -1327,10 +1568,130 @@ export class StudioWebGLRenderer {
       this.compositeProgram.uniformLocations.get('uStrobeLimiter') ?? null,
       postProcess.strobeLimiter ? 1.0 : 0.0
     );
+    gl.uniform1i(
+      this.compositeProgram.uniformLocations.get('uColorGrade') ?? null,
+      COLOR_GRADE_INDEX[postProcess.colorGrade] ?? 0
+    );
+    gl.uniform1f(
+      this.compositeProgram.uniformLocations.get('uGradeIntensity') ?? null,
+      this.resolveGradeIntensity(tl, postProcess)
+    );
 
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.bindVertexArray(null);
     return true;
+  }
+
+  /**
+   * Fills the evaluated scalar table for one scene: base uniforms (or defaults), timeline macro
+   * multipliers / overrides, then Patch Matrix routes on top. No allocation.
+   */
+  private resolveGradeIntensity(tl: TimelineFrame | null, postProcess: PostProcessConfig): number {
+    const lm = this.offlineSession ? null : this.liveMacros;
+    const midi = lm ? lm.macro(MACRO_GRADE_INDEX) : NaN;
+    if (midi === midi) return midi;
+    return tl && tl.gradeIntensity === tl.gradeIntensity ? tl.gradeIntensity : postProcess.gradeIntensity;
+  }
+
+  private evaluateSceneScalars(
+    scene: ShaderSceneModule,
+    telemetry: LiveTelemetryState,
+    baseUniforms: Record<string, number | number[]>,
+    modulations: ModulationRoute[],
+    postProcess: PostProcessConfig
+  ): void {
+    const tl = this.timelineFrame;
+    const lm = this.offlineSession ? null : this.liveMacros;
+    const scalars = this.evaluatedScalars;
+    const params = scene.parameters;
+    let hasGeometryScale = false;
+    let hasDisplacement = false;
+    for (let i = 0; i < params.length; i++) {
+      const param = params[i];
+      if (param.type === 'float') {
+        const raw = baseUniforms[param.key];
+        scalars[param.key] = typeof raw === 'number' ? raw : (param.defaultValue as number);
+        if (param.key === 'uGeometryScale') hasGeometryScale = true;
+        else if (param.key === 'uDisplacement') hasDisplacement = true;
+      }
+    }
+    const midiBloom = lm ? lm.macro(MACRO_BLOOM_INDEX) : NaN;
+    scalars['uBloomIntensity'] =
+      midiBloom === midiBloom
+        ? midiBloom
+        : tl && tl.bloomIntensity === tl.bloomIntensity
+        ? tl.bloomIntensity
+        : postProcess.bloomIntensity;
+    scalars['uChromaticAberration'] = postProcess.chromaticAberration;
+    scalars['uFeedbackMix'] =
+      typeof baseUniforms['uFeedbackMix'] === 'number'
+        ? (baseUniforms['uFeedbackMix'] as number)
+        : postProcess.feedbackDecay;
+
+    // Multipliers: timeline lane x MIDI (each 1 when absent)
+    const midiGain = lm ? lm.macro(MACRO_REACTIVITY_INDEX) : NaN;
+    const midiGeom = lm ? lm.macro(MACRO_GEOMETRY_INDEX) : NaN;
+    const routeGain = (tl ? tl.reactivityGain : 1) * (midiGain === midiGain ? midiGain : 1);
+    const geomGain = (tl ? tl.geometryScale : 1) * (midiGeom === midiGeom ? midiGeom : 1);
+    if (routeGain !== 1 && scalars['uReactivityGain'] !== undefined) scalars['uReactivityGain'] *= routeGain;
+    if (geomGain !== 1) {
+      // Geometry Scale on the newer scenes, displacement on the classic ones
+      if (hasGeometryScale) scalars['uGeometryScale'] *= geomGain;
+      else if (hasDisplacement) scalars['uDisplacement'] *= geomGain;
+    }
+
+    for (let m = 0; m < modulations.length; m++) {
+      const route = modulations[m];
+      const srcVal = this.resolveSourceValue(route.source, telemetry);
+      const shaped = evaluateModulationCurve(srcVal, route.sensitivity, route.curve);
+      if (scalars[route.target] !== undefined) {
+        const midiDepth = lm ? lm.routeAmount(route.id) : NaN;
+        const amount = midiDepth === midiDepth ? midiDepth : route.amount;
+        scalars[route.target] += shaped * amount * routeGain;
+      }
+    }
+  }
+
+  /** Draws one scene into `writeFbo`, reading its previous frame from `readFbo`. */
+  private drawScenePass(
+    scene: ShaderSceneModule,
+    sceneProg: CompiledSceneProgram,
+    readFbo: FboTarget,
+    writeFbo: FboTarget,
+    baseUniforms: Record<string, number | number[]>
+  ): void {
+    const gl = this.gl!;
+    const params = scene.parameters;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, writeFbo.fbo);
+    gl.viewport(0, 0, writeFbo.width, writeFbo.height);
+    gl.useProgram(sceneProg.program);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.audioTex);
+    gl.uniform1i(sceneProg.uniformLocations.get('uAudioTex') ?? null, 0);
+
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, readFbo.tex);
+    gl.uniform1i(sceneProg.uniformLocations.get('uPrevFrame') ?? null, 1);
+
+    for (let i = 0; i < params.length; i++) {
+      const param = params[i];
+      const loc = sceneProg.uniformLocations.get(param.key) ?? null;
+      if (!loc) continue;
+      if (param.type === 'color') {
+        const val =
+          (baseUniforms[param.key] as number[] | undefined) || (param.defaultValue as number[]);
+        gl.uniform3f(loc, val[0] ?? 0, val[1] ?? 0, val[2] ?? 0);
+      } else {
+        const min = param.min ?? -2;
+        const max = param.max ?? 2;
+        const rawEval = this.evaluatedScalars[param.key] ?? 0;
+        const clamped = rawEval < min ? min : rawEval > max ? max : rawEval;
+        gl.uniform1f(loc, clamped);
+      }
+    }
+
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
   private serviceThumbnailRequest(): void {
@@ -1388,6 +1749,8 @@ export class StudioWebGLRenderer {
       if (this.bloomUpProgram) this.gl.deleteProgram(this.bloomUpProgram.program);
       if (this.compositeProgram) this.gl.deleteProgram(this.compositeProgram.program);
       if (this.loopBlendProgram) this.gl.deleteProgram(this.loopBlendProgram.program);
+      if (this.overlayProgram) this.gl.deleteProgram(this.overlayProgram.program);
     }
+    this.overlayCompositor.dispose(this.gl);
   }
 }

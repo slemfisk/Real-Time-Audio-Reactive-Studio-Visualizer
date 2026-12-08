@@ -9,12 +9,18 @@ import {
   timestamp,
 } from 'drizzle-orm/pg-core';
 import type { ShaderSceneId } from '../shared/sceneRegistry';
+import type { ColorGradeId, OverlayAnchor, TimelineConfig } from '../types/studio';
 
 export interface DspConfigRecord {
   fftSize: 1024 | 2048 | 4096;
   attackMs: number;
   releaseMs: number;
   inputGainDb: number;
+  /** Missing from rows saved before crossovers / the transient detector; the client fills them in. */
+  crossoversHz?: number[];
+  transientAttackMs?: number;
+  transientReleaseMs?: number;
+  transientThreshold?: number;
 }
 
 export interface ModulationRouteRecord {
@@ -29,6 +35,7 @@ export interface ModulationRouteRecord {
     | 'uRms'
     | 'uPeak'
     | 'uBeatPulse'
+    | 'uTransient'
     | 'uStereoWidth'
     | 'lfoSine'
     | 'lfoSaw';
@@ -38,6 +45,22 @@ export interface ModulationRouteRecord {
   sensitivity: number;
 }
 
+export interface OverlayConfigRecord {
+  enabled: boolean;
+  exportOnly: boolean;
+  title: string;
+  artist: string;
+  showHud: boolean;
+  anchor: OverlayAnchor;
+  opacity: number;
+  scale: number;
+}
+
+/**
+ * Stored in the post_process jsonb column, so grading and overlay settings need no migration.
+ * The three newer keys are missing from rows saved before they existed; the client fills them
+ * in (normalizePostProcess). Uploaded logo images are never stored, only this metadata.
+ */
 export interface PostProcessConfigRecord {
   bloomIntensity: number;
   bloomThreshold: number;
@@ -45,6 +68,11 @@ export interface PostProcessConfigRecord {
   grainAmount: number;
   feedbackDecay: number;
   strobeLimiter: boolean;
+  colorGrade?: ColorGradeId;
+  gradeIntensity?: number;
+  overlay?: OverlayConfigRecord;
+  /** Scene cues and macro keyframes (bar numbers only); missing from older rows. */
+  timeline?: TimelineConfig;
 }
 
 export const users = pgTable('users', {

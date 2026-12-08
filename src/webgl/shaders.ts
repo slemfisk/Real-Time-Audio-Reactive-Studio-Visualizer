@@ -457,6 +457,79 @@ uniform float uChromaticAberration;
 uniform float uGrainAmount;
 uniform float uBeatPulse;
 uniform float uStrobeLimiter;
+// Color grade preset (index into COLOR_GRADE_IDS; 0 = none) and its blend amount 0..1
+uniform int uColorGrade;
+uniform float uGradeIntensity;
+
+float gradeLuma(vec3 c) {
+  return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// Highlight roll-off: values above the knee approach 1.0 smoothly instead of clipping
+vec3 softShoulder(vec3 c, float knee) {
+  float range = 1.0 - knee;
+  vec3 over = max(c - knee, 0.0);
+  return min(c, vec3(knee)) + range * (1.0 - exp(-over / range));
+}
+
+// Display-referred grade of a [0, 1] image. Every preset runs the same steps with its own
+// settings: black point, S-curve contrast, saturation of the source colour, then a
+// luminance-preserving split tone (each pixel takes the hue of a shadow -> highlight colour ramp
+// at its own luminance, blended in by toneAmount: 1 = full duotone / monochrome), then a soft
+// highlight shoulder.
+vec3 applyColorGrade(vec3 c, int id) {
+  float black = 0.0;
+  float contrast = 0.0;
+  float saturation = 1.0;
+  float toneAmount = 0.0;
+  float knee = 1.0;
+  vec3 shadowColor = vec3(1.0);
+  vec3 highlightColor = vec3(1.0);
+
+  if (id == 1) {
+    // Obsidian Neon: crushed blacks, cool slate shadows, electric cyan-green highlights
+    black = 0.05; contrast = 0.35; saturation = 1.15; toneAmount = 0.5; knee = 0.85;
+    shadowColor = vec3(0.30, 0.40, 0.52);
+    highlightColor = vec3(0.15, 1.0, 0.95);
+  } else if (id == 2) {
+    // Phosphor CRT: emerald monochrome phosphor, pale-green peaks with a soft roll-off
+    black = 0.015; contrast = 0.25; saturation = 0.0; toneAmount = 1.0; knee = 0.8;
+    shadowColor = vec3(0.10, 0.55, 0.22);
+    highlightColor = vec3(0.75, 1.0, 0.80);
+  } else if (id == 3) {
+    // Amber Noir: hard contrast, warm gold highlights over deep charcoal shadows
+    black = 0.03; contrast = 0.8; saturation = 0.7; toneAmount = 0.55; knee = 0.85;
+    shadowColor = vec3(0.30, 0.30, 0.32);
+    highlightColor = vec3(1.0, 0.72, 0.28);
+  } else if (id == 4) {
+    // Ultraviolet: indigo shadows with crisp violet-magenta highlights
+    black = 0.025; contrast = 0.4; saturation = 1.1; toneAmount = 0.5; knee = 0.85;
+    shadowColor = vec3(0.30, 0.20, 0.75);
+    highlightColor = vec3(0.95, 0.45, 1.0);
+  } else if (id == 5) {
+    // Silver Halide: monochrome film curve with toe (S-curve) and shoulder compression
+    black = 0.02; contrast = 0.7; saturation = 0.0; toneAmount = 1.0; knee = 0.82;
+    shadowColor = vec3(1.0, 1.0, 1.0);
+    highlightColor = vec3(1.0, 0.98, 0.94);
+  } else if (id == 6) {
+    // Cyber Crimson: cold obsidian shadows with red-orange peaks
+    black = 0.04; contrast = 0.45; saturation = 1.05; toneAmount = 0.5; knee = 0.85;
+    shadowColor = vec3(0.22, 0.30, 0.45);
+    highlightColor = vec3(1.0, 0.32, 0.12);
+  }
+  // Any other id keeps the identity settings above, which return c unchanged. A single return
+  // path: ANGLE's D3D11 backend warns (X4000) about early returns in this function.
+
+  vec3 g = clamp((c - black) / (1.0 - black), 0.0, 1.0);
+  g = mix(g, g * g * (3.0 - 2.0 * g), contrast);
+  float l = gradeLuma(g);
+  g = mix(vec3(l), g, saturation);
+  vec3 ramp = mix(shadowColor, highlightColor, smoothstep(0.04, 0.7, l));
+  vec3 toned = ramp * (l / max(gradeLuma(ramp), 0.001));
+  g = mix(g, toned, toneAmount);
+  if (knee < 1.0) g = softShoulder(g, knee);
+  return clamp(g, 0.0, 1.0);
+}
 
 // ACES Filmic Tone Mapping Curve (Narkowicz)
 vec3 acesFilm(vec3 x) {
@@ -507,6 +580,13 @@ void main() {
   // Studio vignette
   mapped *= 1.0 - radial * 0.28;
 
+  // Color grade: after bloom, tone mapping and vignette; before grain, so the dither is never
+  // stretched by the grade's contrast. The branding overlay is drawn after this pass, ungraded.
+  if (uColorGrade > 0 && uGradeIntensity > 0.0) {
+    vec3 graded = applyColorGrade(clamp(mapped, 0.0, 1.0), uColorGrade);
+    mapped = mix(mapped, graded, clamp(uGradeIntensity, 0.0, 1.0));
+  }
+
   // Analog film grain + anti-banding dither
   float noise = ign(gl_FragCoord.xy + fract(uTime * 17.3) * 100.0) - 0.5;
   mapped += noise * (uGrainAmount + 0.006);
@@ -532,5 +612,23 @@ void main() {
   vec3 mainColor = texture(uMainTex, vUv).rgb;
   vec3 leadColor = texture(uLeadTex, vUv).rgb;
   fragColor = vec4(mix(mainColor, leadColor, uMix), 1.0);
+}
+`;
+
+/**
+ * Branding / HUD overlay: the overlay texture holds premultiplied RGBA (uploaded from a 2D canvas
+ * with UNPACK_PREMULTIPLY_ALPHA_WEBGL), drawn with blendFunc(ONE, ONE_MINUS_SRC_ALPHA) so
+ * anti-aliased text and logo edges have no dark fringes. Canvas row 0 is the top of the frame,
+ * so v is flipped.
+ */
+export const OVERLAY_FRAGMENT = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform sampler2D uOverlayTex;
+
+void main() {
+  fragColor = texture(uOverlayTex, vec2(vUv.x, 1.0 - vUv.y));
 }
 `;

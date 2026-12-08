@@ -1,6 +1,15 @@
 import { ArrayBufferTarget, Muxer, StreamTarget } from 'mp4-muxer';
 import { studioAudioEngine } from '../audio/audioEngine';
 import { OfflineAudioAnalyzer } from '../audio/offlineAnalysis';
+import {
+  compileTimeline,
+  createTimelineFrame,
+  evaluateTimelineAtTime,
+  type CompiledTimeline,
+  type TimelineFrame,
+  type TimelineGrid,
+} from '../audio/timelineEvaluator';
+import { SHADER_SCENE_BY_ID } from '../webgl/shaders';
 import type {
   DspConfig,
   ModulationRoute,
@@ -8,6 +17,7 @@ import type {
   ShaderSceneModule,
 } from '../types/studio';
 import type { StudioWebGLRenderer } from '../webgl/renderer';
+import { loadOverlayFonts } from '../webgl/overlayCompositor';
 
 export const OFFLINE_RENDER_FPS = 60;
 export const OFFLINE_AUDIO_BITRATE = 192_000;
@@ -100,8 +110,10 @@ export interface OfflineClipOptions {
   /** Crossfade the clip's tail into the moments before startSec so it loops without a seam. */
   seamlessLoop: boolean;
   loopFadeSec: number;
-  /** Detected or user-set tempo, for the filename only; null when there is no trusted grid. */
+  /** Detected or user-set tempo (filename, HUD, timeline); null when there is no trusted grid. */
   bpm: number | null;
+  /** A downbeat of the same grid: timeline bar 1 starts here. Without it the timeline is off. */
+  downbeatSec?: number | null;
 }
 
 /** Video frames in a clip: round((end - start) * 60), at least 1. */
@@ -591,6 +603,21 @@ interface ClipPlan {
   /** Equal-power tail crossfade length in samples (looping clips). */
   loopBlendSamples: number;
   filename: string;
+  /** Clip start in stem seconds: frame i's HUD timecode is startSec + i / 60. */
+  startSec: number;
+  /** Tempo shown by the HUD overlay; null when there is no trusted grid. */
+  hudBpm: number | null;
+  /**
+   * Scene cues and macro automation, evaluated at each frame's stem time (pre-roll, loop
+   * lead-in and encoded frames alike); null when the patch has no active timeline.
+   */
+  timeline: {
+    compiled: CompiledTimeline;
+    grid: TimelineGrid;
+    /** One reused state object per feedback pipeline: no allocation per frame. */
+    main: TimelineFrame;
+    lead: TimelineFrame;
+  } | null;
 }
 
 interface EncodePassContext {
@@ -752,6 +779,15 @@ async function runEncodePass(ctx: EncodePassContext): Promise<OfflineRenderOutpu
     const canvas = host.canvas;
     const renderer = host.renderer;
     let audioCursor = 0;
+    // Timeline state for the next renderOfflineFrame call, at that frame's stem time (uTime)
+    const tl = plan.timeline;
+    const applyTimeline = (frame: TimelineFrame | null, timeSec: number): void => {
+      if (!tl || !frame) return;
+      evaluateTimelineAtTime(timeSec, tl.compiled, tl.grid, frame);
+      renderer.setTimelineFrame(frame);
+    };
+    const mainTimeline = tl ? tl.main : null;
+    const leadTimeline = tl ? tl.lead : null;
 
     // Clip sample idx is stem sample startSample + idx (silence past either end of the stem).
     // Non-looping clips fade in and out linearly; looping clips crossfade their tail, at equal
@@ -810,6 +846,7 @@ async function runEncodePass(ctx: EncodePassContext): Promise<OfflineRenderOutpu
     for (let j = plan.warmupStart; j < 0; j++) {
       throwIfAborted(signal);
       const telemetry = analyzer.analyzeFrame(j);
+      applyTimeline(mainTimeline, telemetry.uTime);
       if (
         !renderer.renderOfflineFrame(
           scene,
@@ -838,6 +875,7 @@ async function runEncodePass(ctx: EncodePassContext): Promise<OfflineRenderOutpu
         for (let j = plan.warmupStart; j < -loopFrames; j++) {
           throwIfAborted(signal);
           const telemetry = leadAnalyzer.analyzeFrame(j);
+          applyTimeline(leadTimeline, telemetry.uTime);
           if (
             !renderer.renderOfflineFrame(
               scene,
@@ -876,11 +914,14 @@ async function runEncodePass(ctx: EncodePassContext): Promise<OfflineRenderOutpu
       // until the task ends. VideoFrame(canvas) snapshots it on the GPU in command order after
       // the draw calls, so no gl.finish() / readback stall is needed.
       const telemetry = analyzer.analyzeFrame(i);
+      // HUD overlay: the exact time of this frame, stepping once per encoded frame
+      renderer.setOverlayFrameInfo(plan.startSec + i / fps, plan.hudBpm);
       let rendered: boolean;
       if (leadAnalyzer && i >= loopFrom) {
         // Seamless loop: blend this tail frame with lead-in frame -F + k. The weight reaches 1
         // on the last frame, which is then lead-in frame -1: the frame right before frame 0.
         const k = i - loopFrom;
+        applyTimeline(mainTimeline, telemetry.uTime);
         rendered = renderer.renderOfflineFrame(
           scene,
           telemetry,
@@ -893,6 +934,7 @@ async function runEncodePass(ctx: EncodePassContext): Promise<OfflineRenderOutpu
           'main'
         );
         const leadTelemetry = leadAnalyzer.analyzeFrame(k - loopFrames);
+        applyTimeline(leadTimeline, leadTelemetry.uTime);
         rendered =
           rendered &&
           renderer.renderOfflineFrame(
@@ -907,8 +949,9 @@ async function runEncodePass(ctx: EncodePassContext): Promise<OfflineRenderOutpu
             'lead'
           );
         const x = (k + 1) / loopFrames;
-        rendered = rendered && renderer.composeOfflineLoopBlend(x * x * (3 - 2 * x));
+        rendered = rendered && renderer.composeOfflineLoopBlend(x * x * (3 - 2 * x), postProcess.overlay);
       } else {
+        applyTimeline(mainTimeline, telemetry.uTime);
         rendered = renderer.renderOfflineFrame(
           scene,
           telemetry,
@@ -1070,6 +1113,9 @@ export async function renderOfflineVideo(
   };
 
   report(0, 'preparing', true);
+  // Overlay text must use its web fonts from frame 0, or the first frames would differ
+  await loadOverlayFonts();
+  throwIfAborted(signal);
 
   const size = `${preset.width}x${preset.height}`;
   const videoPlans = await probeVideoEncoders(preset);
@@ -1116,7 +1162,26 @@ export async function renderOfflineVideo(
       bpm: clip.bpm,
       loop: seamlessLoop,
     }),
+    startSec,
+    hudBpm: clip.bpm,
+    timeline: null,
   };
+  // Bars resolve on the same grid the UI shows; cues before / after the trim still decide which
+  // scene is on screen (and fading) at every rendered frame, the pre-roll included
+  if (clip.bpm !== null && clip.bpm > 0 && typeof clip.downbeatSec === 'number') {
+    const grid: TimelineGrid = { bpm: clip.bpm, downbeatSec: clip.downbeatSec };
+    const compiled = compileTimeline(patch.postProcess.timeline, grid, patch.scene, (id) =>
+      SHADER_SCENE_BY_ID[id as keyof typeof SHADER_SCENE_BY_ID]
+    );
+    if (compiled.active) {
+      plan.timeline = {
+        compiled,
+        grid,
+        main: createTimelineFrame(patch.scene),
+        lead: createTimelineFrame(patch.scene),
+      };
+    }
+  }
 
   const analyzerOptions = {
     channels: channelDataOf(audioBuffer, Math.min(2, audioBuffer.numberOfChannels)),
@@ -1150,6 +1215,8 @@ export async function renderOfflineVideo(
         `Could not allocate the ${size} render targets (WebGL2 context lost or out of GPU memory).`
       );
     }
+    // Build every cued scene's program before frame 0, not mid-render
+    if (plan.timeline) host.renderer.prepareScenes(plan.timeline.compiled.cueScenes);
 
     for (let attempt = 0; attempt < videoPlans.length; attempt++) {
       const videoPlan = videoPlans[attempt];

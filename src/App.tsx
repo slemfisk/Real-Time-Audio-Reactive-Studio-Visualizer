@@ -6,6 +6,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Eye, Info, Volume2, VolumeX, X } from 'lucide-react';
 import { studioAudioEngine } from './audio/audioEngine';
+import { BEAT_GRID_MIN_CONFIDENCE, analyzeBeatGrid } from './audio/beatGrid';
+import {
+  compileTimeline,
+  createTimelineFrame,
+  evaluateTimelineAtTime,
+  liveTimelineState,
+  type CompiledTimeline,
+  type TimelineGrid,
+} from './audio/timelineEvaluator';
+import { SceneTimeline } from './components/SceneTimeline';
+import { liveMidiMacros } from './midi/liveMidiMacros';
+import { midiController } from './midi/midiController';
+import { popoutStage } from './webgl/popoutStage';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import type { OfflineRenderBridge } from './components/OfflineRenderPanel';
 import { OFFLINE_RENDER_PRESETS } from './export/offlineVideoRenderer';
@@ -23,6 +36,7 @@ function StudioWorkspace() {
   const rendererRef = useRef<StudioWebGLRenderer | null>(null);
   const exportLockRef = useRef<boolean>(false);
   const liveLoopRef = useRef<{ pause: () => void; resume: () => void } | null>(null);
+  /** Tempo for the live HUD overlay: the stem's override or trusted detected BPM, else null. */
 
   const [audioReady, setAudioReady] = useState(
     () => studioAudioEngine.getContextState() === 'running'
@@ -38,6 +52,11 @@ function StudioWorkspace() {
   const rightDrawerOpen = useStudioStore((s) => s.rightDrawerOpen);
   const rightTab = useStudioStore((s) => s.rightTab);
   const toasts = useStudioStore((s) => s.toasts);
+  const uploadedTrackName = useStudioStore((s) => s.uploadedTrackName);
+  const beatOverride = useStudioStore((s) => s.offlineBeatOverride);
+  const hudWanted = useStudioStore((s) => s.postProcess.overlay.enabled && s.postProcess.overlay.showHud);
+  const timelineWanted = useStudioStore((s) => s.postProcess.timeline.enabled);
+  const setStemGrid = useStudioStore((s) => s.setStemGrid);
 
   const setPerformanceMode = useStudioStore((s) => s.setPerformanceMode);
   const togglePerformanceMode = useStudioStore((s) => s.togglePerformanceMode);
@@ -108,6 +127,57 @@ function StudioWorkspace() {
     };
   }, [loadPreset, pushToast, user, getFreshIdToken]);
 
+  // Trusted beat grid of the stem: the same grid the offline export uses (analysis cached per
+  // decoded stem), with the user's tempo override for this stem taking precedence. Feeds the
+  // live HUD tempo and the timeline; only decoded and analysed while one of them needs it.
+  useEffect(() => {
+    if (!(hudWanted || timelineWanted) || !uploadedTrackName) {
+      setStemGrid(null);
+      return;
+    }
+    let stale = false;
+    studioAudioEngine
+      .getDecodedSourceBuffer()
+      .then(async (buffer) => {
+        if (stale) return;
+        if (!buffer) {
+          setStemGrid(null);
+          return;
+        }
+        const key = `${uploadedTrackName}|${buffer.length}|${buffer.sampleRate}`;
+        if (beatOverride && beatOverride.key === key) {
+          setStemGrid({
+            key,
+            bpm: beatOverride.bpm,
+            downbeatSec: beatOverride.downbeatSec,
+            durationSec: buffer.duration,
+            overridden: true,
+          });
+          return;
+        }
+        const analysis = await analyzeBeatGrid(buffer);
+        if (stale) return;
+        setStemGrid(
+          analysis.confidence >= BEAT_GRID_MIN_CONFIDENCE
+            ? {
+                key,
+                bpm: analysis.bpm,
+                downbeatSec: analysis.firstDownbeatSec,
+                durationSec: buffer.duration,
+                overridden: false,
+              }
+            : null
+        );
+      })
+      .catch(() => {
+        // No tempo: the HUD shows "--- BPM" and the timeline stays inactive
+        if (!stale) setStemGrid(null);
+      });
+    return () => {
+      stale = true;
+    };
+  }, [hudWanted, timelineWanted, uploadedTrackName, beatOverride, setStemGrid]);
+
   // Decoupled zero-allocation 60/120Hz WebGL2 + DSP render loop
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -123,9 +193,19 @@ function StudioWorkspace() {
 
     studioAudioEngine.telemetry.gpuRenderer = renderer.getGpuRendererInfo();
 
+    // Timeline: recompiled only when the timeline, the stem grid or the base scene changes (by
+    // reference), then evaluated every frame into one reused frame object
+    let compiled: CompiledTimeline | null = null;
+    let compiledFrom: unknown = null;
+    let compiledGridFrom: unknown = null;
+    let compiledSceneId = '';
+    let timelineGrid: TimelineGrid | null = null;
+    const timelineFrame = createTimelineFrame(SHADER_SCENE_BY_ID[useStudioStore.getState().shaderId]);
+
     let rafId = 0;
     let prevTimeMs = performance.now();
     let elapsedSec = 0;
+    let lastPresetLoadSerial = useStudioStore.getState().presetLoadSerial;
     let paused = false;
 
     const loop = (nowMs: number) => {
@@ -165,6 +245,47 @@ function StudioWorkspace() {
           : 0
       );
 
+      // Overlay: the session logo, and the HUD's stem position (wall-clock time otherwise)
+      renderer.setOverlayLogo(state.overlayLogo ? state.overlayLogo.bitmap : null);
+      const audioEl =
+        studioAudioEngine.getSourceType() === 'file' ? studioAudioEngine.getAudioElement() : null;
+      const stemGrid = state.stemGrid;
+      renderer.setOverlayFrameInfo(audioEl ? audioEl.currentTime : elapsedSec, stemGrid ? stemGrid.bpm : null);
+
+      // Timeline: driven by the stem's playhead on its trusted grid
+      const timeline = state.postProcess.timeline;
+      if (timeline !== compiledFrom || stemGrid !== compiledGridFrom || state.shaderId !== compiledSceneId) {
+        compiledFrom = timeline;
+        compiledGridFrom = stemGrid;
+        compiledSceneId = state.shaderId;
+        timelineGrid = stemGrid ? { bpm: stemGrid.bpm, downbeatSec: stemGrid.downbeatSec } : null;
+        compiled = compileTimeline(timeline, timelineGrid, scene, (id) =>
+          SHADER_SCENE_BY_ID[id as keyof typeof SHADER_SCENE_BY_ID]
+        );
+        if (compiled.active) renderer.prepareScenes(compiled.cueScenes);
+        liveTimelineState.compiled = compiled;
+        liveTimelineState.grid = timelineGrid;
+      }
+      const timelineLive = compiled !== null && compiled.active && audioEl !== null;
+      if (timelineLive) {
+        const t = audioEl!.currentTime;
+        evaluateTimelineAtTime(t, compiled!, timelineGrid, timelineFrame);
+        liveTimelineState.timeSec = t;
+      }
+      liveTimelineState.active = timelineLive;
+      liveTimelineState.frame = timelineLive ? timelineFrame : null;
+      renderer.setTimelineFrame(timelineLive ? timelineFrame : null);
+
+      // A freshly loaded preset starts from a clean feedback history (no ghost of the old look)
+      if (state.presetLoadSerial !== lastPresetLoadSerial) {
+        lastPresetLoadSerial = state.presetLoadSerial;
+        renderer.resetLiveFeedback();
+      }
+
+      // MIDI: glide controller values toward their targets (pre-allocated, live frames only)
+      liveMidiMacros.step(dt);
+      renderer.setLiveMacros(liveMidiMacros.anyActive ? liveMidiMacros : null);
+
       renderer.renderFrame(
         scene,
         studioAudioEngine.telemetry,
@@ -201,6 +322,43 @@ function StudioWorkspace() {
       renderer.dispose();
       rendererRef.current = null;
     };
+  }, []);
+
+  // WebMIDI: reconnect on load when it was enabled before (no prompt once permission is granted)
+  useEffect(() => {
+    midiController.autoStart();
+  }, []);
+
+  // Pop-out stage: mirror its open state into the store, close it with this window, and pause
+  // its stream while an offline render owns (and resizes) the canvas
+  useEffect(() => {
+    const unsubscribeStage = popoutStage.onChange((open) => {
+      useStudioStore.getState().setStageOutputActive(open);
+    });
+    const unsubscribeRender = useStudioStore.subscribe((state, prev) => {
+      if (state.offlineRenderActive === prev.offlineRenderActive) return;
+      if (state.offlineRenderActive) popoutStage.suspend();
+      else popoutStage.resume();
+    });
+    const closeStage = () => popoutStage.close();
+    window.addEventListener('pagehide', closeStage);
+    window.addEventListener('beforeunload', closeStage);
+    return () => {
+      unsubscribeStage();
+      unsubscribeRender();
+      window.removeEventListener('pagehide', closeStage);
+      window.removeEventListener('beforeunload', closeStage);
+      popoutStage.close();
+    };
+  }, []);
+
+  const handleOpenStage = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const error = popoutStage.open(canvas, {
+      suspended: useStudioStore.getState().offlineRenderActive,
+    });
+    if (error) useStudioStore.getState().pushToast('error', error);
   }, []);
 
   const offlineRenderBridge = useMemo<OfflineRenderBridge>(
@@ -256,6 +414,7 @@ function StudioWorkspace() {
       } else if (e.key === 'Escape') {
         setActiveModal('none');
         setPerformanceMode(false);
+        useStudioStore.getState().setMidiLearnTarget(null);
       } else if (e.key.length === 1 && e.key >= '1' && e.key <= '9') {
         const preset = FACTORY_PRESETS[Number(e.key) - 1];
         if (preset && loadPreset(preset)) {
@@ -280,6 +439,7 @@ function StudioWorkspace() {
   const handleSetExportLock = useCallback((locked: boolean) => {
     exportLockRef.current = locked;
     rendererRef.current?.setLockFixedResolution(locked);
+    rendererRef.current?.setRealtimeCaptureActive(locked);
   }, []);
 
   const handleForkPreset = useCallback(
@@ -494,9 +654,11 @@ function StudioWorkspace() {
       {/* Studio Drawers & Transport */}
       <PresetDrawer onForkPreset={handleForkPreset} />
       <RightStudioDrawer />
+      {!performanceMode && <SceneTimeline />}
       <TransportTelemetryBar
         audioReady={audioReady}
         onEnsureAudioStarted={handleEnsureAudioStarted}
+        onOpenStage={handleOpenStage}
       />
 
       {/* Audio Setup, Cloud Save & MP4 Export Modals */}
