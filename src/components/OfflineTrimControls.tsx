@@ -60,7 +60,11 @@ export function snapTime(t: number, mode: SnapMode, grid: BeatGrid | null, durat
   return clamp(Math.round(t / FREE_STEP_SECONDS) * FREE_STEP_SECONDS, 0, duration);
 }
 
-/** Moves one handle to `t`, keeping end > start by at least 1 s and both inside the stem. */
+/**
+ * Moves one handle to `t`, keeping end > start by at least 1 s and both inside the stem.
+ * Moving Start past End (or within 1 s of it) carries End forward so the clip keeps its
+ * length, cut short at the end of the stem; near the end of the stem Start stops 1 s early.
+ */
 export function constrainTrim(
   which: TrimHandle,
   t: number,
@@ -69,7 +73,10 @@ export function constrainTrim(
 ): TrimSeconds {
   const minClip = Math.min(OFFLINE_MIN_CLIP_SECONDS, duration);
   if (which === 'start') {
-    return { startSec: clamp(t, 0, Math.max(0, trim.endSec - minClip)), endSec: trim.endSec };
+    const startSec = clamp(t, 0, Math.max(0, duration - minClip));
+    if (startSec <= trim.endSec - minClip) return { startSec, endSec: trim.endSec };
+    const length = Math.max(minClip, trim.endSec - trim.startSec);
+    return { startSec, endSec: Math.min(duration, startSec + length) };
   }
   return { startSec: trim.startSec, endSec: clamp(t, Math.min(duration, trim.startSec + minClip), duration) };
 }
