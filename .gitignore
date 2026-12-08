@@ -9,3 +9,6 @@ coverage/
 
 # Local audio for manual testing
 sample/
+
+# Local preset reference images
+preset_samples/
