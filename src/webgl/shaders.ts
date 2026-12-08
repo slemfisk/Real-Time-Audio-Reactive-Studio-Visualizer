@@ -514,3 +514,23 @@ void main() {
   fragColor = vec4(clamp(mapped, 0.0, 1.0), 1.0);
 }
 `;
+
+/**
+ * Seamless-loop crossfade of two finished (graded) frames: the clip's tail and the lead-in that
+ * precedes its first frame. Both inputs are already display-referred, so this is a plain mix.
+ */
+export const LOOP_BLEND_FRAGMENT = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform sampler2D uMainTex;
+uniform sampler2D uLeadTex;
+uniform float uMix;
+
+void main() {
+  vec3 mainColor = texture(uMainTex, vUv).rgb;
+  vec3 leadColor = texture(uLeadTex, vUv).rgb;
+  fragColor = vec4(mix(mainColor, leadColor, uMix), 1.0);
+}
+`;

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Clapperboard,
@@ -11,11 +11,20 @@ import {
 } from 'lucide-react';
 import { studioAudioEngine } from '../audio/audioEngine';
 import {
+  BEAT_GRID_MIN_CONFIDENCE,
+  analyzeBeatGrid,
+  buildBeatGrid,
+  type BeatGridAnalysis,
+} from '../audio/beatGrid';
+import {
   LARGE_IN_MEMORY_RENDER_BYTES,
   OFFLINE_AUDIO_BITRATE,
   OFFLINE_RENDER_FPS,
   OFFLINE_RENDER_PRESETS,
   OFFLINE_RENDER_PRESET_IDS,
+  buildOfflineRenderFilename,
+  computeClipFrames,
+  computeLoopFadeFrames,
   discardEmptyOutputFile,
   estimateOfflineRenderBytes,
   isAbortError,
@@ -23,6 +32,7 @@ import {
   isOfflineRenderSupported,
   pickOfflineRenderFile,
   renderOfflineVideo,
+  type OfflineClipOptions,
   type OfflineRenderDestination,
   type OfflineRenderPresetId,
   type OfflineRenderProgress,
@@ -32,6 +42,14 @@ import { useStudioStore } from '../store/studioStore';
 import type { AudioSourceType } from '../types/studio';
 import type { StudioWebGLRenderer } from '../webgl/renderer';
 import { SHADER_SCENE_BY_ID } from '../webgl/shaders';
+import {
+  OfflineTrimSection,
+  TrimScrubber,
+  computeSpotifyCanvasRange,
+  formatTimecode,
+  type TempoState,
+  type TrimSeconds,
+} from './OfflineTrimControls';
 
 /** What the offline renderer needs from the workspace that owns the canvas and live loop. */
 export interface OfflineRenderBridge {
@@ -72,13 +90,14 @@ function getDisabledReason(
   supported: boolean,
   hasRenderer: boolean,
   sourceReady: boolean,
-  sourceType: AudioSourceType
+  sourceType: AudioSourceType,
+  decoded: boolean
 ): string | null {
   if (!supported) {
     return 'Offline rendering needs WebCodecs (VideoEncoder / AudioEncoder). Use a current Chrome or Edge.';
   }
   if (!hasRenderer) return 'WebGL2 is unavailable, so there is no pipeline to render.';
-  if (sourceReady) return null;
+  if (sourceReady) return decoded ? null : 'Decoding the stem…';
   if (sourceType === 'live') {
     return 'Live Input has no fixed timeline, so it cannot be rendered offline. Load a local stem (WAV, FLAC, MP3, OGG or M4A) in Audio Routing.';
   }
@@ -202,6 +221,16 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
   const setPresetId = useStudioStore((s) => s.setOfflineRenderPresetId);
   const showFrameGuide = useStudioStore((s) => s.showFrameGuide);
   const setShowFrameGuide = useStudioStore((s) => s.setShowFrameGuide);
+  const storedTrim = useStudioStore((s) => s.offlineTrim);
+  const setStoredTrim = useStudioStore((s) => s.setOfflineTrim);
+  const storedOverride = useStudioStore((s) => s.offlineBeatOverride);
+  const setBeatOverride = useStudioStore((s) => s.setOfflineBeatOverride);
+  const snapPreference = useStudioStore((s) => s.offlineSnapToBar);
+  const setSnapPreference = useStudioStore((s) => s.setOfflineSnapToBar);
+  const seamlessLoop = useStudioStore((s) => s.offlineSeamlessLoop);
+  const setSeamlessLoop = useStudioStore((s) => s.setOfflineSeamlessLoop);
+  const loopFadeSec = useStudioStore((s) => s.offlineLoopFadeSec);
+  const setLoopFadeSec = useStudioStore((s) => s.setOfflineLoopFadeSec);
   const preset = OFFLINE_RENDER_PRESETS[presetId];
 
   const [sourceReady, setSourceReady] = useState(() =>
@@ -229,6 +258,12 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
   const abortRef = useRef<AbortController | null>(null);
   const pickingRef = useRef(false);
   const mountedRef = useRef(true);
+  // The decoded stem and its one-time beat analysis (cached per AudioBuffer, never in rAF)
+  const [stem, setStem] = useState<AudioBuffer | null>(null);
+  const [analysis, setAnalysis] = useState<BeatGridAnalysis | null>(null);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
+  // Clip of the current render, frozen at its start, for the locked view and its playhead
+  const [renderClip, setRenderClip] = useState<{ trim: TrimSeconds; label: string } | null>(null);
 
   useEffect(() => {
     const sync = () => {
@@ -239,6 +274,37 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
     sync();
     return studioAudioEngine.subscribeState(sync);
   }, []);
+
+  // Decode the stem (once; the render reuses it) and analyse its beat grid off the frame loop
+  useEffect(() => {
+    if (!sourceReady) {
+      setStem(null);
+      setAnalysis(null);
+      setAnalysisError(null);
+      return;
+    }
+    let stale = false;
+    studioAudioEngine
+      .getDecodedSourceBuffer()
+      .then((buffer) => {
+        if (stale) return null;
+        setStem((prev) => (prev === buffer ? prev : buffer));
+        if (!buffer) return null;
+        setAnalysis((prev) => (prev && prev.durationSec === buffer.duration ? prev : null));
+        setAnalysisError(null);
+        return analyzeBeatGrid(buffer);
+      })
+      .then((result) => {
+        if (!stale && result) setAnalysis(result);
+      })
+      .catch((err: unknown) => {
+        if (stale) return;
+        setAnalysisError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      stale = true;
+    };
+  }, [sourceReady, sourceDuration, uploadedTrackName]);
 
   // Never leave a render running without its UI: cancelling restores the live preview
   useEffect(() => {
@@ -260,27 +326,115 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
     isOfflineRenderSupported(),
     bridge.getRenderer() !== null,
     sourceReady,
-    sourceType
+    sourceType,
+    stem !== null
   );
   const directToDisk = isDirectToDiskSupported();
 
-  // Display estimates only; the render derives the exact count from the decoded sample length
+  // Trim and tempo state belongs to one stem: a different stem starts from its full length
+  const stemKey = stem ? `${uploadedTrackName ?? 'stem'}|${stem.length}|${stem.sampleRate}` : null;
+  const stemDuration = stem ? stem.duration : 0;
+  const trim: TrimSeconds | null = stem
+    ? storedTrim && storedTrim.key === stemKey
+      ? { startSec: storedTrim.startSec, endSec: storedTrim.endSec }
+      : { startSec: 0, endSec: stemDuration }
+    : null;
+  const override = storedOverride && storedOverride.key === stemKey ? storedOverride : null;
+  const analysisReady = analysis !== null && stem !== null && analysis.durationSec === stem.duration;
+  const tempo: TempoState = {
+    bpm: override ? override.bpm : analysisReady ? analysis.bpm : null,
+    downbeatSec: override ? override.downbeatSec : analysisReady ? analysis.firstDownbeatSec : 0,
+    confidence: analysisReady ? analysis.confidence : null,
+    trusted: override !== null || (analysisReady && analysis.confidence >= BEAT_GRID_MIN_CONFIDENCE),
+    overridden: override !== null,
+    analyzing: stem !== null && !analysisReady && analysisError === null,
+    error: analysisError,
+  };
+  const grid = useMemo(
+    () =>
+      tempo.trusted && tempo.bpm !== null && stem
+        ? buildBeatGrid(tempo.bpm, tempo.downbeatSec, stem.duration, tempo.confidence ?? 1)
+        : null,
+    [tempo.trusted, tempo.bpm, tempo.downbeatSec, tempo.confidence, stem]
+  );
+  // On by default when the grid is trusted; the user's choice wins after that
+  const snapToBar = grid !== null && (snapPreference ?? true);
+
+  // A new stem starts with Snap following its own grid again
+  const lastStemKey = useRef<string | null>(null);
+  useEffect(() => {
+    if (stemKey && lastStemKey.current && lastStemKey.current !== stemKey) setSnapPreference(null);
+    if (stemKey) lastStemKey.current = stemKey;
+  }, [stemKey, setSnapPreference]);
+
+  const clipFrames = trim ? computeClipFrames(trim.startSec, trim.endSec) : null;
+  const loopActive =
+    seamlessLoop && clipFrames !== null && computeLoopFadeFrames(loopFadeSec, clipFrames) > 0;
+  const filenameBpm = grid ? grid.bpm : null;
+  const plannedFilename =
+    clipFrames !== null
+      ? buildOfflineRenderFilename(preset, {
+          durationSec: clipFrames / OFFLINE_RENDER_FPS,
+          bpm: filenameBpm,
+          loop: loopActive,
+        })
+      : null;
+
+  // Estimates follow the trimmed clip
   const estimatedFrames =
-    sourceDuration !== null ? Math.ceil(sourceDuration * OFFLINE_RENDER_FPS) : null;
+    clipFrames ?? (sourceDuration !== null ? Math.ceil(sourceDuration * OFFLINE_RENDER_FPS) : null);
   const estimatedBytes =
-    sourceDuration !== null ? estimateOfflineRenderBytes(sourceDuration, preset.videoBitrate) : null;
+    estimatedFrames !== null
+      ? estimateOfflineRenderBytes(estimatedFrames / OFFLINE_RENDER_FPS, preset.videoBitrate)
+      : null;
   const largeInMemoryRender =
     !directToDisk && estimatedBytes !== null && estimatedBytes > LARGE_IN_MEMORY_RENDER_BYTES;
+
+  const updateTrim = (next: TrimSeconds) => {
+    if (stemKey) setStoredTrim({ key: stemKey, ...next });
+  };
+
+  const handleSpotifyCanvas = () => {
+    if (!trim || !stemKey) return;
+    setPresetId('9x16');
+    setSeamlessLoop(true);
+    const range = computeSpotifyCanvasRange(trim.startSec, stemDuration, grid, snapToBar);
+    updateTrim({ startSec: range.startSec, endSec: range.endSec });
+    const frames = computeClipFrames(range.startSec, range.endSec);
+    pushToast(
+      'success',
+      range.bars !== null && grid
+        ? `Spotify Canvas: ${range.bars} bar${range.bars === 1 ? '' : 's'} at ${grid.bpm} BPM = ${(
+            frames / OFFLINE_RENDER_FPS
+          ).toFixed(3)} s (${frames} frames), 9:16, Seamless Loop on.`
+        : `Spotify Canvas: ${(frames / OFFLINE_RENDER_FPS).toFixed(3)} s (${frames} frames), 9:16, Seamless Loop on.`
+    );
+  };
 
   const handleStart = async () => {
     const renderer = bridge.getRenderer();
     const canvas = bridge.getCanvas();
     if (!renderer || !canvas || running || disabledReason || pickingRef.current) return;
 
-    // The format is fixed at click time: the selector is locked until this render ends
+    if (!trim || !stem) return;
+
+    // The format and clip are fixed at click time: their controls are locked until this render ends
     const renderPreset = OFFLINE_RENDER_PRESETS[useStudioStore.getState().offlineRenderPresetId];
+    const clip: OfflineClipOptions = {
+      startSec: trim.startSec,
+      endSec: trim.endSec,
+      seamlessLoop,
+      loopFadeSec,
+      bpm: filenameBpm,
+    };
+    const frames = computeClipFrames(clip.startSec, clip.endSec);
+    const suggestedName = buildOfflineRenderFilename(renderPreset, {
+      durationSec: frames / OFFLINE_RENDER_FPS,
+      bpm: clip.bpm,
+      loop: seamlessLoop && computeLoopFadeFrames(loopFadeSec, frames) > 0,
+    });
     // The save dialog must open before the first await, while the click's user activation lasts
-    const picking = directToDisk ? pickOfflineRenderFile(renderPreset) : null;
+    const picking = directToDisk ? pickOfflineRenderFile(suggestedName) : null;
     let destination: OfflineRenderDestination = { kind: 'memory' };
     let note: string | null = null;
     if (picking) {
@@ -317,6 +471,14 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
 
     const controller = new AbortController();
     abortRef.current = controller;
+    setRenderClip({
+      trim: { startSec: clip.startSec, endSec: clip.endSec },
+      label: `${formatTimecode(clip.startSec)} → ${formatTimecode(clip.endSec)} · ${(
+        frames / OFFLINE_RENDER_FPS
+      ).toFixed(3)} s${clip.bpm !== null ? ` · ${clip.bpm} BPM` : ''}${
+        seamlessLoop ? ` · Seamless Loop ${loopFadeSec.toFixed(2)} s` : ''
+      }`,
+    });
     setStatus('running');
     setOfflineRenderActive(true);
     let saved = false;
@@ -346,6 +508,7 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
           dspConfig: state.dspConfig,
         },
         renderPreset,
+        clip,
         destination,
         setProgress,
         controller.signal
@@ -357,7 +520,9 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
       setStatus('done');
       const summary = `${renderPreset.aspectLabel} ${renderPreset.width}×${renderPreset.height}, ${
         rendered.totalFrames
-      } frames @ 60 fps in ${formatClock(rendered.wallSeconds * 1000)}`;
+      } frames (${rendered.durationSeconds.toFixed(3)} s${
+        rendered.clip.seamlessLoop ? ', seamless loop' : ''
+      }) @ 60 fps in ${formatClock(rendered.wallSeconds * 1000)}`;
       if (output.kind === 'memory') {
         const url = URL.createObjectURL(output.blob);
         setDownloadUrl(url);
@@ -399,6 +564,26 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
           onChange={setPresetId}
           disabled
         />
+
+        {renderClip && stem && (
+          <div className="space-y-1.5">
+            <TrimScrubber
+              duration={stem.duration}
+              waveform={analysisReady ? analysis.waveform : null}
+              trim={renderClip.trim}
+              grid={grid}
+              snapToBar={false}
+              disabled
+              onChange={() => {}}
+              playheadSec={
+                p && p.phase !== 'preparing'
+                  ? renderClip.trim.startSec + p.frame / OFFLINE_RENDER_FPS
+                  : null
+              }
+            />
+            <p className="font-mono tabular-nums text-[11px] text-[#A1A1AA]">Clip {renderClip.label}</p>
+          </div>
+        )}
 
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 text-sm font-medium text-[#E4E4E7] min-w-0">
@@ -502,6 +687,30 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
         />
       </div>
 
+      {sourceReady && trim && stem && (
+        <OfflineTrimSection
+          duration={stem.duration}
+          waveform={analysisReady ? analysis.waveform : null}
+          trim={trim}
+          grid={grid}
+          tempo={tempo}
+          snapToBar={snapToBar}
+          seamlessLoop={seamlessLoop}
+          loopFadeSec={loopFadeSec}
+          locked={false}
+          playheadSec={null}
+          onTrimChange={updateTrim}
+          onSnapChange={(snap) => setSnapPreference(snap)}
+          onTempoChange={(bpm, downbeatSec) => {
+            if (stemKey) setBeatOverride({ key: stemKey, bpm, downbeatSec });
+          }}
+          onTempoReset={() => setBeatOverride(null)}
+          onSeamlessLoopChange={setSeamlessLoop}
+          onLoopFadeChange={setLoopFadeSec}
+          onSpotifyCanvas={handleSpotifyCanvas}
+        />
+      )}
+
       <dl className="grid grid-cols-3 gap-3 text-xs">
         <div className="px-3 py-2 bg-[#09090B] border border-white/8 rounded-lg">
           <dt className="text-[#8A8A93]">Video</dt>
@@ -525,10 +734,23 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
 
       {sourceReady ? (
         <div className="flex items-center justify-between gap-3 px-3 py-2.5 bg-[#09090B] border border-white/10 rounded-lg text-xs">
-          <span className="truncate text-[#E4E4E7]">{uploadedTrackName || 'Local stem'}</span>
-          <span className="font-mono tabular-nums text-[#A1A1AA] whitespace-nowrap shrink-0">
-            {sourceDuration !== null ? formatClock(sourceDuration * 1000) : '—'}
-            {estimatedFrames !== null && ` · ${estimatedFrames.toLocaleString()} frames`}
+          <span className="min-w-0">
+            <span className="block truncate text-[#E4E4E7]">{uploadedTrackName || 'Local stem'}</span>
+            {plannedFilename && (
+              <span className="block truncate font-mono text-[10px] text-[#71717A]" title="File name">
+                {plannedFilename}
+              </span>
+            )}
+          </span>
+          <span className="font-mono tabular-nums text-[#A1A1AA] whitespace-nowrap shrink-0 text-right">
+            {estimatedFrames !== null
+              ? `${(estimatedFrames / OFFLINE_RENDER_FPS).toFixed(3)} s · ${estimatedFrames.toLocaleString()} frames`
+              : sourceDuration !== null
+              ? formatClock(sourceDuration * 1000)
+              : '—'}
+            {estimatedBytes !== null && (
+              <span className="block text-[10px] text-[#71717A]">~{formatBytes(estimatedBytes)}</span>
+            )}
           </span>
         </div>
       ) : (
@@ -583,7 +805,8 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
               </>
             )}
             {result.preset.aspectLabel} {result.preset.width}×{result.preset.height},{' '}
-            {result.totalFrames.toLocaleString()} frames ({formatClock(result.durationSeconds * 1000)}) rendered in{' '}
+            {result.totalFrames.toLocaleString()} frames ({result.durationSeconds.toFixed(3)} s
+            {result.clip.seamlessLoop ? ', seamless loop' : ''}) rendered in{' '}
             {formatClock(result.wallSeconds * 1000)} · {result.videoCodec}{' '}
             {result.acceleration === 'prefer-hardware' ? 'hardware' : 'software'} + {result.audioCodec}
           </span>

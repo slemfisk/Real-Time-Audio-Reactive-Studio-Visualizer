@@ -1,6 +1,6 @@
 import { ArrayBufferTarget, Muxer, StreamTarget } from 'mp4-muxer';
 import { studioAudioEngine } from '../audio/audioEngine';
-import { OfflineAudioAnalyzer, computeTotalVideoFrames } from '../audio/offlineAnalysis';
+import { OfflineAudioAnalyzer } from '../audio/offlineAnalysis';
 import type {
   DspConfig,
   ModulationRoute,
@@ -80,6 +80,47 @@ const MAX_PENDING_DISK_BYTES = 2 * DISK_WRITE_CHUNK_BYTES;
  */
 export const LARGE_IN_MEMORY_RENDER_BYTES = 384 * 1024 * 1024;
 
+/** Shortest clip the trim range allows. */
+export const OFFLINE_MIN_CLIP_SECONDS = 1.0;
+/** Frames rendered before frame 0 (not encoded) so feedback trails are established at the cut. */
+export const OFFLINE_PREROLL_FRAMES = 60;
+export const LOOP_FADE_DEFAULT_SECONDS = 0.5;
+export const LOOP_FADE_MAX_SECONDS = 1.5;
+/** Spotify Canvas: at most 8 s, 9:16. */
+export const SPOTIFY_CANVAS_MAX_SECONDS = 8.0;
+/** Linear fade at both ends of a non-looping clip, so a cut mid-waveform does not click. */
+const CLIP_EDGE_FADE_SECONDS = 0.008;
+/** Loop audio blend when the clip starts too early for a full lead-in crossfade. */
+const LOOP_SHORT_BLEND_SECONDS = 0.02;
+
+/** The part of the stem to render, and how its ends are treated. */
+export interface OfflineClipOptions {
+  startSec: number;
+  endSec: number;
+  /** Crossfade the clip's tail into the moments before startSec so it loops without a seam. */
+  seamlessLoop: boolean;
+  loopFadeSec: number;
+  /** Detected or user-set tempo, for the filename only; null when there is no trusted grid. */
+  bpm: number | null;
+}
+
+/** Video frames in a clip: round((end - start) * 60), at least 1. */
+export function computeClipFrames(startSec: number, endSec: number): number {
+  return Math.max(1, Math.round((endSec - startSec) * OFFLINE_RENDER_FPS));
+}
+
+/** Loop crossfade length in frames: the requested fade, capped at min(1.5 s, clip / 4). */
+export function computeLoopFadeFrames(loopFadeSec: number, clipFrames: number): number {
+  const cap = Math.min(Math.round(LOOP_FADE_MAX_SECONDS * OFFLINE_RENDER_FPS), Math.floor(clipFrames / 4));
+  const wanted = Math.max(1, Math.round(loopFadeSec * OFFLINE_RENDER_FPS));
+  return Math.max(0, Math.min(wanted, cap));
+}
+
+/** Clip lengths are shown and named with up to 3 decimals and no trailing zeros: 7.5, 8, 6.857. */
+export function formatClipSeconds(seconds: number): string {
+  return String(Math.round(seconds * 1000) / 1000);
+}
+
 /** Expected MP4 size: the preset's video bitrate plus the audio bitrate, over the duration. */
 export function estimateOfflineRenderBytes(durationSeconds: number, videoBitrate: number): number {
   return (durationSeconds * (videoBitrate + OFFLINE_AUDIO_BITRATE)) / 8;
@@ -149,11 +190,28 @@ export type OfflineRenderOutput =
   | { kind: 'disk'; filename: string; bytes: number }
   | { kind: 'memory'; filename: string; bytes: number; blob: Blob };
 
+export interface OfflineRenderClipInfo {
+  startSec: number;
+  endSec: number;
+  /** Audio samples (at the encoded rate) skipped before the clip: floor(startSec * rate). */
+  startSample: number;
+  /** Audio samples encoded. */
+  audioFrames: number;
+  audioSampleRate: number;
+  seamlessLoop: boolean;
+  loopFadeFrames: number;
+  /** Lead-in audio crossfade length in samples (0 when not looping). */
+  loopAudioBlendSamples: number;
+  prerollFrames: number;
+  bpm: number | null;
+}
+
 export interface OfflineRenderResult {
   output: OfflineRenderOutput;
   preset: OfflineRenderPreset;
   totalFrames: number;
   durationSeconds: number;
+  clip: OfflineRenderClipInfo;
   videoCodec: string;
   audioCodec: string;
   acceleration: AccelerationPreference;
@@ -205,9 +263,22 @@ export function isDirectToDiskSupported(): boolean {
   return typeof window !== 'undefined' && typeof window.showSaveFilePicker === 'function';
 }
 
-/** E.g. `vektor-dsp-9x16-1080x1920-60fps.mp4`, for both the save dialog and the Blob download. */
-export function buildOfflineRenderFilename(preset: OfflineRenderPreset): string {
-  return `vektor-dsp-${preset.id}-${preset.width}x${preset.height}-${OFFLINE_RENDER_FPS}fps.mp4`;
+export interface OfflineRenderFilenameInfo {
+  durationSec: number;
+  bpm: number | null;
+  loop: boolean;
+}
+
+/**
+ * E.g. `vektor-dsp-9x16-7.5s-128bpm-loop.mp4`, for both the save dialog and the Blob download.
+ * The tempo is included only when there is a trusted beat grid.
+ */
+export function buildOfflineRenderFilename(
+  preset: OfflineRenderPreset,
+  { durationSec, bpm, loop }: OfflineRenderFilenameInfo
+): string {
+  const tempo = bpm !== null && Number.isFinite(bpm) ? `-${Math.round(bpm * 10) / 10}bpm` : '';
+  return `vektor-dsp-${preset.id}-${formatClipSeconds(durationSec)}s${tempo}${loop ? '-loop' : ''}.mp4`;
 }
 
 /**
@@ -215,12 +286,12 @@ export function buildOfflineRenderFilename(preset: OfflineRenderPreset): string 
  * any await: the dialog needs the click's transient user activation, which async setup such as
  * decoding the stem would outlast. Rejects with an AbortError if the user dismisses the dialog.
  */
-export function pickOfflineRenderFile(preset: OfflineRenderPreset): Promise<FileSystemFileHandle> {
+export function pickOfflineRenderFile(suggestedName: string): Promise<FileSystemFileHandle> {
   if (!window.showSaveFilePicker) {
     return Promise.reject(new Error('This browser cannot save files directly to disk.'));
   }
   return window.showSaveFilePicker({
-    suggestedName: buildOfflineRenderFilename(preset),
+    suggestedName,
     id: 'vektor-offline-render',
     startIn: 'videos',
     excludeAcceptAllOption: true,
@@ -504,15 +575,35 @@ function describeVideoPlan(plan: VideoEncodePlan): string {
   return `H.264 ${plan.config.codec} (${plan.acceleration === 'prefer-hardware' ? 'hardware' : 'software'})`;
 }
 
+/** Frame and sample layout of a clip render, computed once by renderOfflineVideo. */
+interface ClipPlan {
+  totalFrames: number;
+  /** First frame rendered (<= 0): frames warmupStart..-1 are rendered but not encoded. */
+  warmupStart: number;
+  /** Loop crossfade frames F: clip frames N-F..N-1 blend into lead-in frames -F..-1. 0 = off. */
+  loopFadeFrames: number;
+  /** Encoded-rate sample of the stem that becomes clip sample 0. */
+  startSample: number;
+  audioFrames: number;
+  /** Linear fade-in / fade-out lengths in samples (non-looping clips). */
+  fadeInSamples: number;
+  fadeOutSamples: number;
+  /** Equal-power tail crossfade length in samples (looping clips). */
+  loopBlendSamples: number;
+  filename: string;
+}
+
 interface EncodePassContext {
   host: OfflineRenderHost;
   analyzer: OfflineAudioAnalyzer;
+  /** Second analyzer for the loop lead-in pipeline; null when not looping. */
+  leadAnalyzer: OfflineAudioAnalyzer | null;
   patch: OfflinePatchSnapshot;
   preset: OfflineRenderPreset;
   videoPlan: VideoEncodePlan;
   audioPlan: AudioEncodePlan;
   encodeAudio: AudioBuffer;
-  totalFrames: number;
+  plan: ClipPlan;
   destination: OfflineRenderDestination;
   signal: AbortSignal;
   handles: { videoFrames: number; audioData: number };
@@ -521,20 +612,21 @@ interface EncodePassContext {
 }
 
 /**
- * One full encode from frame 0: resets every accumulator, then for each frame encodes the
- * audio that covers it, analyses, renders, captures and encodes the video frame.
- * Streams the MP4 into the destination file, or assembles it in memory.
+ * One full encode from frame 0: resets every accumulator, renders the pre-roll warm-up, then for
+ * each frame encodes the audio that covers it, analyses, renders, captures and encodes the video
+ * frame. Streams the MP4 into the destination file, or assembles it in memory.
  */
 async function runEncodePass(ctx: EncodePassContext): Promise<OfflineRenderOutput> {
   const {
     host,
     analyzer,
+    leadAnalyzer,
     patch,
     preset,
     videoPlan,
     audioPlan,
     encodeAudio,
-    totalFrames,
+    plan,
     destination,
     signal,
     handles,
@@ -542,7 +634,10 @@ async function runEncodePass(ctx: EncodePassContext): Promise<OfflineRenderOutpu
   const fps = OFFLINE_RENDER_FPS;
   const sampleRate = audioPlan.sampleRate;
   const channels = audioPlan.numberOfChannels;
-  const totalAudioFrames = encodeAudio.length;
+  const totalFrames = plan.totalFrames;
+  const totalAudioFrames = plan.audioFrames;
+  const loopFrames = leadAnalyzer ? plan.loopFadeFrames : 0;
+  const loopFrom = totalFrames - loopFrames;
 
   // A fresh writable per pass: a software retry reopens the same handle, with no second dialog
   const disk = destination.kind === 'disk' ? await DiskWriteSink.open(destination.handle) : null;
@@ -632,8 +727,9 @@ async function runEncodePass(ctx: EncodePassContext): Promise<OfflineRenderOutpu
       bitrate: OFFLINE_AUDIO_BITRATE,
     });
 
-    // Every pass starts from identical state: empty feedback FBOs, zeroed filters, t = 0
+    // Every pass starts from identical state: empty feedback FBOs, zeroed filters
     analyzer.reset();
+    leadAnalyzer?.reset();
     host.renderer.resetOfflineFeedback();
 
     // Everything the loop touches is allocated here, once
@@ -657,13 +753,43 @@ async function runEncodePass(ctx: EncodePassContext): Promise<OfflineRenderOutpu
     const renderer = host.renderer;
     let audioCursor = 0;
 
+    // Clip sample idx is stem sample startSample + idx (silence past either end of the stem).
+    // Non-looping clips fade in and out linearly; looping clips crossfade their tail, at equal
+    // power, into the samples just before startSample, so sample L-1 leads into sample 0.
+    const srcLength = encodeAudio.length;
+    const clipStart = plan.startSample;
+    const fadeIn = plan.fadeInSamples;
+    const fadeOut = plan.fadeOutSamples;
+    const blend = plan.loopBlendSamples;
+    const tailLength = blend > 0 ? blend : fadeOut;
+    const tailFrom = totalAudioFrames - tailLength;
+    const leadFrom = clipStart - blend;
+    const halfPi = Math.PI / 2;
+
     // Chunks start on multiples of AUDIO_CHUNK_FRAMES, so only the final one can be short
     const encodeAudioChunk = (): void => {
       const count = Math.min(AUDIO_CHUNK_FRAMES, totalAudioFrames - audioCursor);
       for (let c = 0; c < channels; c++) {
         const src = pcm[c];
         const base = c * count;
-        for (let j = 0; j < count; j++) scratch[base + j] = src[audioCursor + j];
+        for (let j = 0; j < count; j++) {
+          const idx = audioCursor + j;
+          const at = clipStart + idx;
+          let v = at >= 0 && at < srcLength ? src[at] : 0;
+          if (idx < fadeIn) v *= (idx + 0.5) / fadeIn;
+          if (idx >= tailFrom) {
+            const k = idx - tailFrom;
+            if (blend > 0) {
+              const g = ((k + 0.5) / blend) * halfPi;
+              const leadAt = leadFrom + k;
+              const lead = leadAt >= 0 && leadAt < srcLength ? src[leadAt] : 0;
+              v = v * Math.cos(g) + lead * Math.sin(g);
+            } else {
+              v *= (tailLength - k - 0.5) / tailLength;
+            }
+          }
+          scratch[base + j] = v;
+        }
       }
       audioInit.numberOfFrames = count;
       audioInit.timestamp = Math.round((audioCursor * 1_000_000) / sampleRate);
@@ -679,9 +805,57 @@ async function runEncodePass(ctx: EncodePassContext): Promise<OfflineRenderOutpu
       audioCursor += count;
     };
 
+    // Pre-roll: frames warmupStart..-1 run the scene and its feedback (no bloom / composite, not
+    // encoded), so trails and smoothed telemetry are already established at frame 0
+    for (let j = plan.warmupStart; j < 0; j++) {
+      throwIfAborted(signal);
+      const telemetry = analyzer.analyzeFrame(j);
+      if (
+        !renderer.renderOfflineFrame(
+          scene,
+          telemetry,
+          analyzer.audioTextureData,
+          analyzer.audioTextureByteFallback,
+          uniforms,
+          modulations,
+          postProcess,
+          'none',
+          'main'
+        )
+      ) {
+        throw new Error('The WebGL2 context was lost during the offline render.');
+      }
+      if ((j & 7) === 0) await ctx.yielder.yield();
+    }
+
     for (let i = 0; i < totalFrames; i++) {
       throwIfAborted(signal);
       checkErrors();
+
+      if (leadAnalyzer && i === loopFrom) {
+        // The lead-in pipeline replays the pre-roll up to frame -F-1 with its own feedback
+        // history, so its frames -F..-1 are exactly the frames that precede frame 0
+        for (let j = plan.warmupStart; j < -loopFrames; j++) {
+          throwIfAborted(signal);
+          const telemetry = leadAnalyzer.analyzeFrame(j);
+          if (
+            !renderer.renderOfflineFrame(
+              scene,
+              telemetry,
+              leadAnalyzer.audioTextureData,
+              leadAnalyzer.audioTextureByteFallback,
+              uniforms,
+              modulations,
+              postProcess,
+              'none',
+              'lead'
+            )
+          ) {
+            throw new Error('The WebGL2 context was lost during the offline render.');
+          }
+          if ((j & 7) === 0) await ctx.yielder.yield();
+        }
+      }
 
       // Backpressure: bound the frames in flight so GPU memory stays flat on slow encoders
       await waitForQueue(video, MAX_VIDEO_ENCODE_QUEUE);
@@ -702,15 +876,49 @@ async function runEncodePass(ctx: EncodePassContext): Promise<OfflineRenderOutpu
       // until the task ends. VideoFrame(canvas) snapshots it on the GPU in command order after
       // the draw calls, so no gl.finish() / readback stall is needed.
       const telemetry = analyzer.analyzeFrame(i);
-      const rendered = renderer.renderOfflineFrame(
-        scene,
-        telemetry,
-        analyzer.audioTextureData,
-        analyzer.audioTextureByteFallback,
-        uniforms,
-        modulations,
-        postProcess
-      );
+      let rendered: boolean;
+      if (leadAnalyzer && i >= loopFrom) {
+        // Seamless loop: blend this tail frame with lead-in frame -F + k. The weight reaches 1
+        // on the last frame, which is then lead-in frame -1: the frame right before frame 0.
+        const k = i - loopFrom;
+        rendered = renderer.renderOfflineFrame(
+          scene,
+          telemetry,
+          analyzer.audioTextureData,
+          analyzer.audioTextureByteFallback,
+          uniforms,
+          modulations,
+          postProcess,
+          'loopMain',
+          'main'
+        );
+        const leadTelemetry = leadAnalyzer.analyzeFrame(k - loopFrames);
+        rendered =
+          rendered &&
+          renderer.renderOfflineFrame(
+            scene,
+            leadTelemetry,
+            leadAnalyzer.audioTextureData,
+            leadAnalyzer.audioTextureByteFallback,
+            uniforms,
+            modulations,
+            postProcess,
+            'loopLead',
+            'lead'
+          );
+        const x = (k + 1) / loopFrames;
+        rendered = rendered && renderer.composeOfflineLoopBlend(x * x * (3 - 2 * x));
+      } else {
+        rendered = renderer.renderOfflineFrame(
+          scene,
+          telemetry,
+          analyzer.audioTextureData,
+          analyzer.audioTextureByteFallback,
+          uniforms,
+          modulations,
+          postProcess
+        );
+      }
       if (!rendered) {
         throw new Error('The WebGL2 context was lost during the offline render.');
       }
@@ -756,7 +964,7 @@ async function runEncodePass(ctx: EncodePassContext): Promise<OfflineRenderOutpu
     const { buffer } = target as ArrayBufferTarget;
     return {
       kind: 'memory',
-      filename: buildOfflineRenderFilename(preset),
+      filename: plan.filename,
       bytes: buffer.byteLength,
       blob: new Blob([buffer], { type: 'video/mp4' }),
     };
@@ -782,9 +990,14 @@ async function runEncodePass(ctx: EncodePassContext): Promise<OfflineRenderOutpu
 }
 
 /**
- * Renders the whole stem to a 60 fps H.264 + AAC MP4 at the preset's exact size (1920x1080,
- * 1080x1920 or 1080x1080), frame by frame, independent of wall-clock speed: heavy shaders take
- * longer to export but never drop or duplicate frames.
+ * Renders the clip [startSec, endSec) of the stem to a 60 fps H.264 + AAC MP4 at the preset's
+ * exact size (1920x1080, 1080x1920 or 1080x1080), frame by frame, independent of wall-clock
+ * speed: heavy shaders take longer to export but never drop or duplicate frames.
+ *
+ * Clip frame i shows time startSec + i / 60 and is analysed on the same samples the encoder
+ * writes at i / 60 (0-sample A/V offset). Up to 1 s before startSec is rendered first as a
+ * warm-up and not encoded. With seamlessLoop, the last F frames (and the matching audio) are
+ * crossfaded into the F frames before startSec, so the file plays as a loop without a seam.
  *
  * While it runs, the live rAF loop is paused, stem playback is silenced, and the canvas is
  * owned by the offline session. All of that, including the live canvas size and DPR scale, is
@@ -799,6 +1012,7 @@ export async function renderOfflineVideo(
   audioBuffer: AudioBuffer,
   patch: OfflinePatchSnapshot,
   preset: OfflineRenderPreset,
+  clip: OfflineClipOptions,
   destination: OfflineRenderDestination,
   onProgress: (progress: OfflineRenderProgress) => void,
   signal: AbortSignal
@@ -812,7 +1026,21 @@ export async function renderOfflineVideo(
 
   const startedAt = performance.now();
   const fps = OFFLINE_RENDER_FPS;
-  const totalFrames = computeTotalVideoFrames(audioBuffer.length, audioBuffer.sampleRate, fps);
+  const stemSeconds = audioBuffer.duration;
+  const startSec = Math.min(Math.max(0, clip.startSec), stemSeconds);
+  const endSec = Math.min(Math.max(startSec, clip.endSec), stemSeconds);
+  if (endSec - startSec < 1 / fps) {
+    throw new Error('The trim range is empty: set End after Start.');
+  }
+  const totalFrames = computeClipFrames(startSec, endSec);
+  const loopFadeFrames = clip.seamlessLoop ? computeLoopFadeFrames(clip.loopFadeSec, totalFrames) : 0;
+  const seamlessLoop = loopFadeFrames > 0;
+  // Pre-roll, clamped at the start of the stem. A loop also needs F lead-in frames before frame 0
+  // (they may reach before the stem, where the analysis reads silence)
+  const framesBeforeStart = Math.floor(startSec * fps + 1e-6);
+  const warmupStart = seamlessLoop
+    ? -Math.max(loopFadeFrames, Math.min(OFFLINE_PREROLL_FRAMES + loopFadeFrames, framesBeforeStart))
+    : -Math.min(OFFLINE_PREROLL_FRAMES, framesBeforeStart);
   let note: string | null = null;
   let passStartedAt = startedAt;
   let lastReportAt = -Infinity;
@@ -859,14 +1087,49 @@ export async function renderOfflineVideo(
   );
   throwIfAborted(signal);
 
-  const analyzer = new OfflineAudioAnalyzer({
+  // Audio layout at the encoded rate
+  const rate = audioPlan.sampleRate;
+  const startSample = Math.floor(startSec * rate);
+  // A loop is exactly N frames of audio long, so the file repeats on a frame boundary
+  const audioFrames = seamlessLoop
+    ? Math.round((totalFrames * rate) / fps)
+    : Math.max(1, Math.floor(endSec * rate) - startSample);
+  const edgeFade = Math.min(Math.round(CLIP_EDGE_FADE_SECONDS * rate), Math.floor(audioFrames / 4));
+  let loopBlendSamples = 0;
+  if (seamlessLoop) {
+    loopBlendSamples = Math.round((loopFadeFrames * rate) / fps);
+    // Not enough stem before startSec for the full crossfade: a short boundary blend instead
+    if (startSample < loopBlendSamples) loopBlendSamples = Math.round(LOOP_SHORT_BLEND_SECONDS * rate);
+    loopBlendSamples = Math.max(1, Math.min(loopBlendSamples, Math.floor(audioFrames / 4)));
+  }
+  const plan: ClipPlan = {
+    totalFrames,
+    warmupStart,
+    loopFadeFrames,
+    startSample,
+    audioFrames,
+    fadeInSamples: seamlessLoop ? 0 : edgeFade,
+    fadeOutSamples: seamlessLoop ? 0 : edgeFade,
+    loopBlendSamples,
+    filename: buildOfflineRenderFilename(preset, {
+      durationSec: totalFrames / fps,
+      bpm: clip.bpm,
+      loop: seamlessLoop,
+    }),
+  };
+
+  const analyzerOptions = {
     channels: channelDataOf(audioBuffer, Math.min(2, audioBuffer.numberOfChannels)),
     sampleRate: audioBuffer.sampleRate,
     fps,
     fftSize: patch.dspConfig.fftSize,
     dspConfig: patch.dspConfig,
     strobeLimiter: patch.postProcess.strobeLimiter,
-  });
+    originSample: Math.floor(startSec * audioBuffer.sampleRate),
+    originSec: startSec,
+  };
+  const analyzer = new OfflineAudioAnalyzer(analyzerOptions);
+  const leadAnalyzer = seamlessLoop ? new OfflineAudioAnalyzer(analyzerOptions) : null;
 
   const handles = { videoFrames: 0, audioData: 0 };
   const yielder = new MacrotaskYielder();
@@ -876,7 +1139,13 @@ export async function renderOfflineVideo(
   const restorePlayback = studioAudioEngine.suspendPlaybackForOfflineRender();
 
   try {
-    if (!host.renderer.beginOfflineSession({ width: preset.width, height: preset.height })) {
+    if (
+      !host.renderer.beginOfflineSession({
+        width: preset.width,
+        height: preset.height,
+        loopBlend: seamlessLoop,
+      })
+    ) {
       throw new Error(
         `Could not allocate the ${size} render targets (WebGL2 context lost or out of GPU memory).`
       );
@@ -890,12 +1159,13 @@ export async function renderOfflineVideo(
         const output = await runEncodePass({
           host,
           analyzer,
+          leadAnalyzer,
           patch,
           preset,
           videoPlan,
           audioPlan,
           encodeAudio,
-          totalFrames,
+          plan,
           destination,
           signal,
           handles,
@@ -910,7 +1180,19 @@ export async function renderOfflineVideo(
           output,
           preset,
           totalFrames,
-          durationSeconds: audioBuffer.duration,
+          durationSeconds: totalFrames / fps,
+          clip: {
+            startSec,
+            endSec,
+            startSample,
+            audioFrames,
+            audioSampleRate: rate,
+            seamlessLoop,
+            loopFadeFrames,
+            loopAudioBlendSamples: loopBlendSamples,
+            prerollFrames: -warmupStart,
+            bpm: clip.bpm,
+          },
           videoCodec: videoPlan.config.codec,
           audioCodec: audioPlan.codec,
           acceleration: videoPlan.acceleration,

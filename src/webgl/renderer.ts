@@ -10,6 +10,7 @@ import {
   BLOOM_UPSAMPLE_FRAGMENT,
   COMPOSITE_GRADING_FRAGMENT,
   FULLSCREEN_VERTEX_SHADER,
+  LOOP_BLEND_FRAGMENT,
   SHADER_SCENES,
 } from './shaders';
 
@@ -29,6 +30,29 @@ interface CompiledSceneProgram {
 export interface OfflineRenderSize {
   width: number;
   height: number;
+  /**
+   * Allocates the seamless-loop resources for the whole session: a second (lead-in) feedback
+   * pair and two composite targets for the crossfade. Freed by endOfflineSession().
+   */
+  loopBlend?: boolean;
+}
+
+/**
+ * Where an offline frame goes: the canvas backbuffer (captured by the encoder), nowhere (a
+ * pre-roll warm-up frame: scene + feedback only, no bloom or composite), or one of the two
+ * seamless-loop composite targets that composeOfflineLoopBlend() mixes into the canvas.
+ */
+export type OfflineFrameOutput = 'canvas' | 'none' | 'loopMain' | 'loopLead';
+
+/** Which feedback history a frame advances: the clip's own, or the loop lead-in's. */
+export type OfflineFeedbackPipeline = 'main' | 'lead';
+
+interface LoopBlendResources {
+  leadPing: FboTarget;
+  leadPong: FboTarget;
+  leadPingIndex: number;
+  mainTarget: FboTarget;
+  leadTarget: FboTarget;
 }
 
 interface OfflineSessionState {
@@ -62,6 +86,7 @@ export class StudioWebGLRenderer {
   private bloomDownProgram: CompiledSceneProgram | null = null;
   private bloomUpProgram: CompiledSceneProgram | null = null;
   private compositeProgram: CompiledSceneProgram | null = null;
+  private loopBlendProgram: CompiledSceneProgram | null = null;
 
   // Ping-Pong feedback FBOs + 3-level Dual-Kawase Bloom mip chain
   private fboPing: FboTarget | null = null;
@@ -74,6 +99,12 @@ export class StudioWebGLRenderer {
   private currentScale: number = 1.0;
   private lockFixedResolution: boolean = false;
   private offlineSession: OfflineSessionState | null = null;
+  /** Seamless-loop FBOs, allocated once per offline session that asks for them. */
+  private loopBlend: LoopBlendResources | null = null;
+  /** Pass 4 target: null = the canvas backbuffer; otherwise a loop composite target. */
+  private compositeTargetFbo: WebGLFramebuffer | null = null;
+  /** Pre-roll warm-up: advance scene feedback only, skip bloom and composite. */
+  private skipPostPasses: boolean = false;
   private cachedCssWidth: number = 0;
   private cachedCssHeight: number = 0;
   private lastDevicePixelRatio: number = 1.0;
@@ -146,6 +177,9 @@ export class StudioWebGLRenderer {
       this.bloomDownProgram = null;
       this.bloomUpProgram = null;
       this.compositeProgram = null;
+      this.loopBlendProgram = null;
+      this.loopBlend = null;
+      this.compositeTargetFbo = null;
       this.fboPing = null;
       this.fboPong = null;
       this.fboBloomHalf = null;
@@ -348,6 +382,11 @@ export class StudioWebGLRenderer {
         'uStrobeLimiter',
       ]
     );
+    this.loopBlendProgram = this.compileProgram(FULLSCREEN_VERTEX_SHADER, LOOP_BLEND_FRAGMENT, [
+      'uMainTex',
+      'uLeadTex',
+      'uMix',
+    ]);
 
     for (let i = 0; i < SHADER_SCENES.length; i++) {
       this.ensureSceneCompiled(SHADER_SCENES[i]);
@@ -781,7 +820,7 @@ export class StudioWebGLRenderer {
    * endOfflineSession(), which restores the live size and DPR. Returns false when the GPU
    * resources could not be created.
    */
-  public beginOfflineSession({ width, height }: OfflineRenderSize): boolean {
+  public beginOfflineSession({ width, height, loopBlend = false }: OfflineRenderSize): boolean {
     const gl = this.gl;
     if (!gl || this.isContextCurrentlyLost || gl.isContextLost() || this.offlineSession) {
       return false;
@@ -822,7 +861,38 @@ export class StudioWebGLRenderer {
       this.endOfflineSession();
       return false;
     }
+    if (loopBlend) {
+      const leadPing = this.createFboTarget(width, height);
+      const leadPong = this.createFboTarget(width, height);
+      const mainTarget = this.createFboTarget(width, height);
+      const leadTarget = this.createFboTarget(width, height);
+      if (!leadPing || !leadPong || !mainTarget || !leadTarget || !this.loopBlendProgram) {
+        this.destroyFbo(leadPing);
+        this.destroyFbo(leadPong);
+        this.destroyFbo(mainTarget);
+        this.destroyFbo(leadTarget);
+        this.endOfflineSession();
+        return false;
+      }
+      this.loopBlend = { leadPing, leadPong, leadPingIndex: 0, mainTarget, leadTarget };
+    }
     return true;
+  }
+
+  private destroyLoopBlend(): void {
+    const loop = this.loopBlend;
+    this.loopBlend = null;
+    this.compositeTargetFbo = null;
+    if (!loop) return;
+    const gl = this.gl;
+    if (gl && !gl.isContextLost()) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+    }
+    this.destroyFbo(loop.leadPing);
+    this.destroyFbo(loop.leadPong);
+    this.destroyFbo(loop.mainTarget);
+    this.destroyFbo(loop.leadTarget);
   }
 
   /**
@@ -837,6 +907,14 @@ export class StudioWebGLRenderer {
     this.clearFboTarget(this.fboBloomHalf);
     this.clearFboTarget(this.fboBloomQuarter);
     this.clearFboTarget(this.fboBloomEighth);
+    const loop = this.loopBlend;
+    if (loop) {
+      this.clearFboTarget(loop.leadPing);
+      this.clearFboTarget(loop.leadPong);
+      this.clearFboTarget(loop.mainTarget);
+      this.clearFboTarget(loop.leadTarget);
+      loop.leadPingIndex = 0;
+    }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, this.offlineSession.width, this.offlineSession.height);
     gl.clear(gl.COLOR_BUFFER_BIT);
@@ -848,6 +926,10 @@ export class StudioWebGLRenderer {
    * resolution or wall-clock dependence. The caller must capture the canvas in the same task
    * (before yielding to the event loop), while the drawing buffer still holds this frame.
    * Returns false if the context is lost or the pipeline is incomplete.
+   *
+   * `output` and `pipeline` serve the pre-roll warm-up ('none') and the seamless loop
+   * ('loopMain' / 'loopLead', 'lead' feedback history); both need a session begun with loopBlend
+   * except 'none' on the main pipeline.
    */
   public renderOfflineFrame(
     scene: ShaderSceneModule,
@@ -856,7 +938,9 @@ export class StudioWebGLRenderer {
     audioByteTex: Uint8Array,
     baseUniforms: Record<string, number | number[]>,
     modulations: ModulationRoute[],
-    postProcess: PostProcessConfig
+    postProcess: PostProcessConfig,
+    output: OfflineFrameOutput = 'canvas',
+    pipeline: OfflineFeedbackPipeline = 'main'
   ): boolean {
     const gl = this.gl;
     const session = this.offlineSession;
@@ -869,19 +953,77 @@ export class StudioWebGLRenderer {
       this.canvas.width = session.width;
       this.canvas.height = session.height;
     }
-    return this.executePipeline(
-      session.width,
-      session.height,
-      0,
-      0,
-      scene,
-      telemetry,
-      audioFloatTex,
-      audioByteTex,
-      baseUniforms,
-      modulations,
-      postProcess
-    );
+    const loop = this.loopBlend;
+    if ((output === 'loopMain' || output === 'loopLead' || pipeline === 'lead') && !loop) {
+      return false;
+    }
+
+    this.skipPostPasses = output === 'none';
+    this.compositeTargetFbo =
+      output === 'loopMain' ? loop!.mainTarget.fbo : output === 'loopLead' ? loop!.leadTarget.fbo : null;
+    // The lead-in has its own feedback history: swap it in for this frame, then swap it back
+    const swapLead = pipeline === 'lead';
+    if (swapLead) this.swapLeadFeedback(loop!);
+    try {
+      return this.executePipeline(
+        session.width,
+        session.height,
+        0,
+        0,
+        scene,
+        telemetry,
+        audioFloatTex,
+        audioByteTex,
+        baseUniforms,
+        modulations,
+        postProcess
+      );
+    } finally {
+      if (swapLead) this.swapLeadFeedback(loop!);
+      this.skipPostPasses = false;
+      this.compositeTargetFbo = null;
+    }
+  }
+
+  private swapLeadFeedback(loop: LoopBlendResources): void {
+    const ping = this.fboPing;
+    const pong = this.fboPong;
+    const index = this.pingIndex;
+    this.fboPing = loop.leadPing;
+    this.fboPong = loop.leadPong;
+    this.pingIndex = loop.leadPingIndex;
+    loop.leadPing = ping!;
+    loop.leadPong = pong!;
+    loop.leadPingIndex = index;
+  }
+
+  /**
+   * Seamless loop: draws mix(loopMain, loopLead, weight) into the canvas backbuffer, after both
+   * targets were rendered for this frame. weight 1 at the last frame shows only the lead-in
+   * frame that directly precedes frame 0, so the clip wraps without a cut.
+   */
+  public composeOfflineLoopBlend(weight: number): boolean {
+    const gl = this.gl;
+    const session = this.offlineSession;
+    const loop = this.loopBlend;
+    const prog = this.loopBlendProgram;
+    if (!gl || !session || !loop || !prog || this.isContextCurrentlyLost || gl.isContextLost()) {
+      return false;
+    }
+    gl.bindVertexArray(this.dummyVao);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, session.width, session.height);
+    gl.useProgram(prog.program);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, loop.mainTarget.tex);
+    gl.uniform1i(prog.uniformLocations.get('uMainTex') ?? null, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, loop.leadTarget.tex);
+    gl.uniform1i(prog.uniformLocations.get('uLeadTex') ?? null, 1);
+    gl.uniform1f(prog.uniformLocations.get('uMix') ?? null, weight < 0 ? 0 : weight > 1 ? 1 : weight);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindVertexArray(null);
+    return true;
   }
 
   /**
@@ -893,6 +1035,7 @@ export class StudioWebGLRenderer {
     const session = this.offlineSession;
     if (!session) return;
     this.offlineSession = null;
+    this.destroyLoopBlend();
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
     this.currentScale =
@@ -1070,6 +1213,12 @@ export class StudioWebGLRenderer {
 
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
+    if (this.skipPostPasses) {
+      // Warm-up frame: only the feedback history matters, nothing is shown or encoded
+      gl.bindVertexArray(null);
+      return true;
+    }
+
     // Pass 3a: Dual-Kawase 3-Level Bloom Downsample Chain (Full -> 1/2 -> 1/4 -> 1/8)
     gl.useProgram(this.bloomDownProgram.program);
     gl.uniform1i(this.bloomDownProgram.uniformLocations.get('uInputTex') ?? null, 0);
@@ -1140,7 +1289,7 @@ export class StudioWebGLRenderer {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     // Pass 4: Studio Composite, Chromatic Aberration, ACES Filmic & Anti-Banding Grain Dither
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.compositeTargetFbo);
     gl.viewport(outX, outY, renderW, renderH);
     gl.useProgram(this.compositeProgram.program);
 
@@ -1228,6 +1377,7 @@ export class StudioWebGLRenderer {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
     }
+    this.destroyLoopBlend();
     this.destroyAllFbos();
     if (this.gl && !this.gl.isContextLost()) {
       if (this.audioTex) this.gl.deleteTexture(this.audioTex);
@@ -1237,6 +1387,7 @@ export class StudioWebGLRenderer {
       if (this.bloomDownProgram) this.gl.deleteProgram(this.bloomDownProgram.program);
       if (this.bloomUpProgram) this.gl.deleteProgram(this.bloomUpProgram.program);
       if (this.compositeProgram) this.gl.deleteProgram(this.compositeProgram.program);
+      if (this.loopBlendProgram) this.gl.deleteProgram(this.loopBlendProgram.program);
     }
   }
 }
