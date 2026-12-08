@@ -118,6 +118,12 @@ export interface OfflineAnalyzerOptions {
   fftSize: FftSizeOption;
   dspConfig: DspConfig;
   strobeLimiter: boolean;
+  /**
+   * Trimmed renders: frame 0 is centred on this sample (floor(startSec * sampleRate)) and its
+   * uTime is originSec, so clip frame i sees exactly the audio the encoder writes at i / fps.
+   */
+  originSample?: number;
+  originSec?: number;
 }
 
 /**
@@ -153,6 +159,8 @@ export class OfflineAudioAnalyzer {
   private readonly inputGain: number;
   private readonly dspConfig: DspConfig;
   private readonly strobeLimiter: boolean;
+  private readonly originSample: number;
+  private readonly originSec: number;
 
   constructor(options: OfflineAnalyzerOptions) {
     const { channels, sampleRate, fps, fftSize } = options;
@@ -169,6 +177,8 @@ export class OfflineAudioAnalyzer {
     this.inputGain = Math.pow(10, options.dspConfig.inputGainDb / 20);
     this.dspConfig = { ...options.dspConfig };
     this.strobeLimiter = options.strobeLimiter;
+    this.originSample = Math.max(0, Math.floor(options.originSample ?? 0));
+    this.originSec = options.originSec ?? 0;
     this.totalFrames = computeTotalVideoFrames(this.length, sampleRate, fps);
 
     this.fft = new RadixTwoFft(fftSize);
@@ -205,8 +215,10 @@ export class OfflineAudioAnalyzer {
   }
 
   /**
-   * Computes telemetry and the audio texture for video frame `frameIndex`. Frames must be
-   * visited in order from 0 (the smoothing filters carry state between frames).
+   * Computes telemetry and the audio texture for video frame `frameIndex`, relative to the
+   * origin. Frames must be visited in order (the smoothing filters carry state between frames),
+   * starting at 0 or at a negative index for a pre-roll warm-up. Before the start of the stem
+   * the window reads silence.
    */
   public analyzeFrame(frameIndex: number): LiveTelemetryState {
     const t = this.telemetry;
@@ -214,10 +226,10 @@ export class OfflineAudioAnalyzer {
     const half = n >> 1;
     const dt = this.dt;
 
-    this.core.beginFrame(t, frameIndex / this.fps, dt);
+    this.core.beginFrame(t, this.originSec + frameIndex / this.fps, dt);
 
     // Integer form of floor((i / fps) * sampleRate): exact, so no frame lands one sample off
-    const center = Math.floor((frameIndex * this.sampleRate) / this.fps);
+    const center = this.originSample + Math.floor((frameIndex * this.sampleRate) / this.fps);
     const start = center - half;
     const left = this.left;
     const right = this.right;

@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type { OfflineRenderPresetId } from '../export/offlineVideoRenderer';
+
 import { isShaderSceneId, type ShaderSceneId } from '../shared/sceneRegistry';
 import type {
   DspConfig,
@@ -8,6 +9,20 @@ import type {
   StudioPreset,
 } from '../types/studio';
 import { SHADER_SCENE_BY_ID } from '../webgl/shaders';
+
+/** Offline render clip, in seconds of the stem it was set on. */
+export interface OfflineTrimRange {
+  key: string;
+  startSec: number;
+  endSec: number;
+}
+
+export interface OfflineBeatOverride {
+  key: string;
+  bpm: number;
+  /** Any downbeat: bar lines fall on downbeatSec + k * 4 beats. */
+  downbeatSec: number;
+}
 
 const LOCAL_STORAGE_KEY = 'vektor_dsp_workspace_v1';
 
@@ -388,6 +403,18 @@ interface StudioStoreState {
   offlineRenderPresetId: OfflineRenderPresetId;
   /** Previews the selected preset's framing on the live canvas, with dark bars around it. */
   showFrameGuide: boolean;
+  /**
+   * Offline render trim range. `key` names the stem it was set on (name | duration), so a new
+   * stem starts from its full length instead of inheriting a range that may not fit it.
+   */
+  offlineTrim: OfflineTrimRange | null;
+  /** User tempo / downbeat correction of the detected beat grid, for the same stem key. */
+  offlineBeatOverride: OfflineBeatOverride | null;
+  /** Snap to Bar: null follows the grid (on when the tempo is detected with confidence). */
+  offlineSnapToBar: boolean | null;
+  offlineSeamlessLoop: boolean;
+  /** Requested loop crossfade; the render caps it at min(1.5 s, clip / 4). */
+  offlineLoopFadeSec: number;
   toasts: StudioToast[];
 
   // Actions
@@ -416,6 +443,12 @@ interface StudioStoreState {
   setOfflineRenderActive: (active: boolean) => void;
   setOfflineRenderPresetId: (id: OfflineRenderPresetId) => void;
   setShowFrameGuide: (show: boolean) => void;
+  // The trim / tempo / loop setters do nothing while an offline render runs
+  setOfflineTrim: (trim: OfflineTrimRange | null) => void;
+  setOfflineBeatOverride: (override: OfflineBeatOverride | null) => void;
+  setOfflineSnapToBar: (snap: boolean | null) => void;
+  setOfflineSeamlessLoop: (loop: boolean) => void;
+  setOfflineLoopFadeSec: (seconds: number) => void;
   setActivePresetMeta: (name: string, slug: string | null) => void;
   pushToast: (kind: StudioToastKind, message: string) => void;
   dismissToast: (id: string) => void;
@@ -434,6 +467,11 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   offlineRenderActive: false,
   offlineRenderPresetId: '16x9',
   showFrameGuide: false,
+  offlineTrim: null,
+  offlineBeatOverride: null,
+  offlineSnapToBar: null,
+  offlineSeamlessLoop: false,
+  offlineLoopFadeSec: 0.5,
   toasts: [],
 
   setShaderScene: (shaderId) => {
@@ -546,6 +584,23 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
     if (!get().offlineRenderActive) set({ offlineRenderPresetId: id });
   },
   setShowFrameGuide: (show) => set({ showFrameGuide: show }),
+  setOfflineTrim: (trim) => {
+    if (!get().offlineRenderActive) set({ offlineTrim: trim });
+  },
+  setOfflineBeatOverride: (override) => {
+    if (!get().offlineRenderActive) set({ offlineBeatOverride: override });
+  },
+  setOfflineSnapToBar: (snap) => {
+    if (!get().offlineRenderActive) set({ offlineSnapToBar: snap });
+  },
+  setOfflineSeamlessLoop: (loop) => {
+    if (!get().offlineRenderActive) set({ offlineSeamlessLoop: loop });
+  },
+  setOfflineLoopFadeSec: (seconds) => {
+    if (!get().offlineRenderActive && Number.isFinite(seconds)) {
+      set({ offlineLoopFadeSec: Math.min(1.5, Math.max(1 / 60, seconds)) });
+    }
+  },
   setActivePresetMeta: (name, slug) => {
     set({ activePresetName: name, activePresetSlug: slug });
     persistWorkspace(get());

@@ -294,7 +294,7 @@ export const StudioModals: React.FC<StudioModalsProps> = ({
       onClick={closeModal}
     >
       <div
-        className="w-full max-w-lg bg-[#121215] border border-white/12 rounded-xl overflow-hidden text-[#F4F4F6]"
+        className="w-full max-w-lg max-h-full overflow-y-auto overscroll-contain bg-[#121215] border border-white/12 rounded-xl text-[#F4F4F6]"
         onClick={(e) => e.stopPropagation()}
       >
         {/* AUDIO SETUP MODAL */}

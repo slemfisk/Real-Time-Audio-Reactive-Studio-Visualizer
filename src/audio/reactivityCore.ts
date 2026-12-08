@@ -120,7 +120,9 @@ export class ReactivityCore {
     t.uTime = elapsedSeconds;
     t.uDeltaTime = dtSeconds;
     t.lfoSine = 0.5 + 0.5 * Math.sin(elapsedSeconds * 1.8);
-    t.lfoSaw = (elapsedSeconds * 0.35) % 1;
+    // Wrapped into [0, 1) also for negative time (a loop lead-in before the start of the stem)
+    const saw = (elapsedSeconds * 0.35) % 1;
+    t.lfoSaw = saw < 0 ? saw + 1 : saw;
   }
 
   /** Releases every envelope towards silence when no audio graph is running. */
