@@ -16,6 +16,7 @@ import { useAuth } from '../context/AuthContext';
 import { recordStudioCanvasVideo, type VideoExportResult } from '../export/videoExporter';
 import { useStudioStore } from '../store/studioStore';
 import type { AudioDeviceOption, StudioPreset, TestSignalMode } from '../types/studio';
+import { OfflineRenderPanel, type OfflineRenderBridge } from './OfflineRenderPanel';
 
 interface StudioModalsProps {
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
@@ -23,7 +24,10 @@ interface StudioModalsProps {
   forkTarget: StudioPreset | null;
   onClearForkTarget: () => void;
   onSetExportLockResolution: (locked: boolean) => void;
+  offlineRenderBridge: OfflineRenderBridge;
 }
+
+type ExportMode = 'realtime' | 'offline';
 
 export const StudioModals: React.FC<StudioModalsProps> = ({
   canvasRef,
@@ -31,9 +35,11 @@ export const StudioModals: React.FC<StudioModalsProps> = ({
   forkTarget,
   onClearForkTarget,
   onSetExportLockResolution,
+  offlineRenderBridge,
 }) => {
   const activeModal = useStudioStore((s) => s.activeModal);
   const setActiveModal = useStudioStore((s) => s.setActiveModal);
+  const offlineRenderActive = useStudioStore((s) => s.offlineRenderActive);
   const dspConfig = useStudioStore((s) => s.dspConfig);
   const shaderId = useStudioStore((s) => s.shaderId);
   const uniforms = useStudioStore((s) => s.uniforms);
@@ -72,6 +78,13 @@ export const StudioModals: React.FC<StudioModalsProps> = ({
   const [exportDownloadUrl, setExportDownloadUrl] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const abortExportRef = useRef<AbortController | null>(null);
+  const [exportMode, setExportMode] = useState<ExportMode>('realtime');
+
+  // Default to the offline renderer whenever a local stem is loaded
+  useEffect(() => {
+    if (activeModal !== 'export' || isExporting || offlineRenderActive) return;
+    setExportMode(studioAudioEngine.hasOfflineRenderableSource() ? 'offline' : 'realtime');
+  }, [activeModal]);
 
   // Device hot-swapping listener when Audio Setup modal opens
   useEffect(() => {
@@ -108,6 +121,8 @@ export const StudioModals: React.FC<StudioModalsProps> = ({
   }, [exportDownloadUrl]);
 
   const closeModal = () => {
+    // An offline render can take minutes; only its explicit Cancel button may stop it
+    if (offlineRenderActive) return;
     if (isExporting && abortExportRef.current) {
       abortExportRef.current.abort();
       setIsExporting(false);
@@ -564,116 +579,155 @@ export const StudioModals: React.FC<StudioModalsProps> = ({
               <button
                 type="button"
                 onClick={closeModal}
+                disabled={offlineRenderActive}
                 aria-label="Close modal"
-                className="p-1.5 text-[#8A8A93] hover:text-white rounded-md"
+                className="p-1.5 text-[#8A8A93] hover:text-white disabled:opacity-30 disabled:hover:text-[#8A8A93] rounded-md"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-6 space-y-5">
-              <p className="text-xs text-[#8A8A93] leading-relaxed">
-                Captures the full-resolution WebGL2 post-processed canvas and synchronized stereo PCM audio directly in your browser via hardware-accelerated WebCodecs H.264 + AAC/Opus MP4 muxing.
-              </p>
-
-              <div className="grid grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-xs text-[#A1A1AA] mb-1">Duration</label>
-                  <select
-                    disabled={isExporting}
-                    value={exportDuration}
-                    onChange={(e) => setExportDuration(Number(e.target.value))}
-                    className="w-full px-3 py-2 text-xs font-mono bg-[#09090B] border border-white/12 rounded-lg"
-                  >
-                    <option value={5}>5 Seconds</option>
-                    <option value={10}>10 Seconds</option>
-                    <option value={15}>15 Seconds</option>
-                    <option value={30}>30 Seconds</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs text-[#A1A1AA] mb-1">Framerate</label>
-                  <select
-                    disabled={isExporting}
-                    value={exportFps}
-                    onChange={(e) => setExportFps(Number(e.target.value) as 30 | 60)}
-                    className="w-full px-3 py-2 text-xs font-mono bg-[#09090B] border border-white/12 rounded-lg"
-                  >
-                    <option value={60}>60 FPS</option>
-                    <option value={30}>30 FPS</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs text-[#A1A1AA] mb-1">Target Bitrate</label>
-                  <select
-                    disabled={isExporting}
-                    value={exportBitrate}
-                    onChange={(e) => setExportBitrate(Number(e.target.value))}
-                    className="w-full px-3 py-2 text-xs font-mono bg-[#09090B] border border-white/12 rounded-lg"
-                  >
-                    <option value={8}>8 Mbps</option>
-                    <option value={16}>16 Mbps</option>
-                    <option value={24}>24 Mbps</option>
-                  </select>
-                </div>
-              </div>
-
-              {exportError && (
-                <p className="text-xs text-amber-400 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2">
-                  {exportError}
-                </p>
-              )}
-
-              {(isExporting || exportResult) && (
-                <div className="space-y-2 pt-1">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-[#D4D4D8]">{exportStatus}</span>
-                    <span className="font-mono tabular-nums text-cyan-300">
-                      {Math.round(exportProgress * 100)}%
-                    </span>
-                  </div>
-                  <div className="h-2 w-full bg-[#09090B] rounded-full overflow-hidden border border-white/8">
-                    <div
-                      className="h-full bg-cyan-400 transition-transform duration-150 origin-left"
-                      style={{ transform: `scaleX(${exportProgress})` }}
-                    />
-                  </div>
-                </div>
-              )}
-
-              <div className="pt-2 flex items-center justify-end gap-2">
-                {exportResult && exportDownloadUrl && (
-                  <a
-                    href={exportDownloadUrl}
-                    download={exportResult.filename}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-emerald-500 hover:bg-emerald-400 text-[#09090B] rounded-lg transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    Download {exportResult.filename.split('.').pop()?.toUpperCase()}
-                  </a>
-                )}
-
-                {isExporting ? (
+            {/* Export mode: wall-clock capture of the live preview vs. deterministic offline render */}
+            <div className="px-6 pt-5">
+              <div
+                role="tablist"
+                aria-label="Export mode"
+                className="grid grid-cols-2 gap-1 p-1 bg-[#09090B] border border-white/10 rounded-lg"
+              >
+                {(
+                  [
+                    ['realtime', 'Real-time Capture'],
+                    ['offline', 'Offline 60 fps Render'],
+                  ] as Array<[ExportMode, string]>
+                ).map(([mode, label]) => (
                   <button
+                    key={mode}
                     type="button"
-                    onClick={() => abortExportRef.current?.abort()}
-                    className="px-4 py-2 text-xs font-medium bg-rose-500/20 text-rose-300 border border-rose-500/40 rounded-lg"
+                    role="tab"
+                    aria-selected={exportMode === mode}
+                    disabled={isExporting || offlineRenderActive}
+                    onClick={() => setExportMode(mode)}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors disabled:cursor-not-allowed ${
+                      exportMode === mode
+                        ? 'bg-white/10 text-white'
+                        : 'text-[#8A8A93] hover:text-white disabled:hover:text-[#8A8A93]'
+                    }`}
                   >
-                    Stop Capture
+                    {label}
                   </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={handleStartVideoExport}
-                    className="px-4 py-2 text-xs font-medium bg-cyan-500 hover:bg-cyan-400 text-[#09090B] rounded-lg transition-colors whitespace-nowrap shrink-0"
-                  >
-                    Start Render
-                  </button>
-                )}
+                ))}
               </div>
             </div>
+
+            {exportMode === 'offline' ? (
+              <div className="p-6">
+                <OfflineRenderPanel bridge={offlineRenderBridge} />
+              </div>
+            ) : (
+              <div className="p-6 space-y-5">
+                <p className="text-xs text-[#8A8A93] leading-relaxed">
+                  Captures the full-resolution WebGL2 post-processed canvas and synchronized stereo PCM audio directly in your browser via hardware-accelerated WebCodecs H.264 + AAC/Opus MP4 muxing.
+                </p>
+
+                <div className="grid grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs text-[#A1A1AA] mb-1">Duration</label>
+                    <select
+                      disabled={isExporting}
+                      value={exportDuration}
+                      onChange={(e) => setExportDuration(Number(e.target.value))}
+                      className="w-full px-3 py-2 text-xs font-mono bg-[#09090B] border border-white/12 rounded-lg"
+                    >
+                      <option value={5}>5 Seconds</option>
+                      <option value={10}>10 Seconds</option>
+                      <option value={15}>15 Seconds</option>
+                      <option value={30}>30 Seconds</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs text-[#A1A1AA] mb-1">Framerate</label>
+                    <select
+                      disabled={isExporting}
+                      value={exportFps}
+                      onChange={(e) => setExportFps(Number(e.target.value) as 30 | 60)}
+                      className="w-full px-3 py-2 text-xs font-mono bg-[#09090B] border border-white/12 rounded-lg"
+                    >
+                      <option value={60}>60 FPS</option>
+                      <option value={30}>30 FPS</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs text-[#A1A1AA] mb-1">Target Bitrate</label>
+                    <select
+                      disabled={isExporting}
+                      value={exportBitrate}
+                      onChange={(e) => setExportBitrate(Number(e.target.value))}
+                      className="w-full px-3 py-2 text-xs font-mono bg-[#09090B] border border-white/12 rounded-lg"
+                    >
+                      <option value={8}>8 Mbps</option>
+                      <option value={16}>16 Mbps</option>
+                      <option value={24}>24 Mbps</option>
+                    </select>
+                  </div>
+                </div>
+
+                {exportError && (
+                  <p className="text-xs text-amber-400 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2">
+                    {exportError}
+                  </p>
+                )}
+
+                {(isExporting || exportResult) && (
+                  <div className="space-y-2 pt-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-[#D4D4D8]">{exportStatus}</span>
+                      <span className="font-mono tabular-nums text-cyan-300">
+                        {Math.round(exportProgress * 100)}%
+                      </span>
+                    </div>
+                    <div className="h-2 w-full bg-[#09090B] rounded-full overflow-hidden border border-white/8">
+                      <div
+                        className="h-full bg-cyan-400 transition-transform duration-150 origin-left"
+                        style={{ transform: `scaleX(${exportProgress})` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div className="pt-2 flex items-center justify-end gap-2">
+                  {exportResult && exportDownloadUrl && (
+                    <a
+                      href={exportDownloadUrl}
+                      download={exportResult.filename}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-emerald-500 hover:bg-emerald-400 text-[#09090B] rounded-lg transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Download {exportResult.filename.split('.').pop()?.toUpperCase()}
+                    </a>
+                  )}
+
+                  {isExporting ? (
+                    <button
+                      type="button"
+                      onClick={() => abortExportRef.current?.abort()}
+                      className="px-4 py-2 text-xs font-medium bg-rose-500/20 text-rose-300 border border-rose-500/40 rounded-lg"
+                    >
+                      Stop Capture
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={handleStartVideoExport}
+                      className="px-4 py-2 text-xs font-medium bg-cyan-500 hover:bg-cyan-400 text-[#09090B] rounded-lg transition-colors whitespace-nowrap shrink-0"
+                    >
+                      Start Render
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>

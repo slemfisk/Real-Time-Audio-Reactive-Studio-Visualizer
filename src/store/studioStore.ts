@@ -1,11 +1,13 @@
 import { create } from 'zustand';
+import type { OfflineRenderPresetId } from '../export/offlineVideoRenderer';
+import { isShaderSceneId, type ShaderSceneId } from '../shared/sceneRegistry';
 import type {
   DspConfig,
   ModulationRoute,
   PostProcessConfig,
   StudioPreset,
 } from '../types/studio';
-import { SHADER_SCENES } from '../webgl/shaders';
+import { SHADER_SCENE_BY_ID } from '../webgl/shaders';
 
 const LOCAL_STORAGE_KEY = 'vektor_dsp_workspace_v1';
 
@@ -156,7 +158,128 @@ export const FACTORY_PRESETS: StudioPreset[] = [
       strobeLimiter: true,
     },
   },
+  {
+    id: 'factory_monolith_grid',
+    version: '1.0',
+    name: 'Monolith Grid',
+    authorName: 'Vektor Acoustic Lab',
+    description: 'Brutalist obsidian monoliths over a mirrored grid: sub-bass lifts the slabs, onsets fire edge rim light.',
+    shaderId: 'monolith_grid',
+    isFactory: true,
+    dspConfig: {
+      fftSize: 2048,
+      attackMs: 10,
+      releaseMs: 170,
+      inputGainDb: 0,
+    },
+    uniforms: {
+      uBaseColor: [0.035, 0.036, 0.045],
+      uAccentColor: [1.0, 0.16, 0.22],
+      uGeometryScale: 1.0,
+      uFeedbackMix: 0.5,
+      uChromaShift: 0.25,
+      uReactivityGain: 1.0,
+    },
+    modulations: [
+      { id: 'm1', source: 'uBeatPulse', target: 'uBloomIntensity', amount: 0.45, curve: 'gate', sensitivity: 1.2 },
+      { id: 'm2', source: 'uMid', target: 'uChromaShift', amount: 0.35, curve: 'log', sensitivity: 1.1 },
+      { id: 'm3', source: 'uSub', target: 'uFeedbackMix', amount: 0.3, curve: 'exp', sensitivity: 1.2 },
+    ],
+    postProcess: {
+      bloomIntensity: 0.7,
+      bloomThreshold: 0.5,
+      chromaticAberration: 0.14,
+      grainAmount: 0.05,
+      feedbackDecay: 0.6,
+      strobeLimiter: false,
+    },
+  },
+  {
+    id: 'factory_harmonic_ferrofluid',
+    version: '1.0',
+    name: 'Harmonic Ferrofluid',
+    authorName: 'Vektor Acoustic Lab',
+    description: 'Dark liquid metal that thickens with bass and RMS, raises magnetic spikes on sub hits and disperses light on the highs.',
+    shaderId: 'harmonic_ferrofluid',
+    isFactory: true,
+    dspConfig: {
+      fftSize: 2048,
+      attackMs: 18,
+      releaseMs: 260,
+      inputGainDb: 0,
+    },
+    uniforms: {
+      uBaseColor: [0.045, 0.045, 0.06],
+      uAccentColor: [0.5, 0.38, 1.0],
+      uGeometryScale: 1.0,
+      uFeedbackMix: 0.6,
+      uChromaShift: 0.35,
+      uReactivityGain: 1.0,
+    },
+    modulations: [
+      { id: 'm1', source: 'uAir', target: 'uChromaShift', amount: 0.4, curve: 'log', sensitivity: 1.2 },
+      { id: 'm2', source: 'lfoSine', target: 'uGeometryScale', amount: 0.1, curve: 'linear', sensitivity: 1.0 },
+      { id: 'm3', source: 'uBass', target: 'uFeedbackMix', amount: 0.18, curve: 'exp', sensitivity: 1.1 },
+    ],
+    postProcess: {
+      bloomIntensity: 0.55,
+      bloomThreshold: 0.55,
+      chromaticAberration: 0.1,
+      grainAmount: 0.045,
+      feedbackDecay: 0.6,
+      strobeLimiter: false,
+    },
+  },
+  {
+    id: 'factory_phosphor_vectorfield',
+    version: '1.0',
+    name: 'Phosphor Vectorfield',
+    authorName: 'Vektor Acoustic Lab',
+    description: 'Mastering vector scope: waveform trace, Lissajous rosettes and FFT rings with phosphor afterglow and peak flares.',
+    shaderId: 'phosphor_vectorfield',
+    isFactory: true,
+    dspConfig: {
+      fftSize: 4096,
+      attackMs: 6,
+      releaseMs: 140,
+      inputGainDb: 0,
+    },
+    uniforms: {
+      uBaseColor: [0.01, 0.025, 0.018],
+      uAccentColor: [0.22, 1.0, 0.45],
+      uGeometryScale: 1.0,
+      uFeedbackMix: 0.8,
+      uChromaShift: 0.2,
+      uReactivityGain: 1.0,
+    },
+    modulations: [
+      { id: 'm1', source: 'uBeatPulse', target: 'uBloomIntensity', amount: 0.4, curve: 'gate', sensitivity: 1.2 },
+      { id: 'm2', source: 'uHighMid', target: 'uChromaShift', amount: 0.3, curve: 'linear', sensitivity: 1.2 },
+      { id: 'm3', source: 'uRms', target: 'uFeedbackMix', amount: 0.15, curve: 'linear', sensitivity: 1.0 },
+    ],
+    postProcess: {
+      bloomIntensity: 0.75,
+      bloomThreshold: 0.4,
+      chromaticAberration: 0.08,
+      grainAmount: 0.06,
+      feedbackDecay: 0.8,
+      strobeLimiter: false,
+    },
+  },
 ];
+
+/** Names an unrecognised scene ID for a message, without echoing an arbitrarily long value. */
+function describeSceneId(value: unknown): string {
+  return typeof value === 'string' ? `"${value.slice(0, 64)}"` : 'no scene';
+}
+
+/** The first modulatable float of a scene: where a new Patch Matrix route points by default. */
+function defaultModulationTarget(shaderId: ShaderSceneId): string {
+  const param = SHADER_SCENE_BY_ID[shaderId].parameters.find(
+    (p) => p.type === 'float' && p.modulatable
+  );
+  return param?.key ?? 'uBloomIntensity';
+}
 
 function detectReducedMotion(): boolean {
   if (typeof window === 'undefined') return false;
@@ -166,26 +289,33 @@ function detectReducedMotion(): boolean {
 function loadInitialWorkspace() {
   const reducedMotion = detectReducedMotion();
   const defaultPreset = reducedMotion ? FACTORY_PRESETS[3] : FACTORY_PRESETS[0];
+  // Set when a saved workspace cannot be restored as it was; shown as a toast once the store exists
+  let restoreNotice: string | null = null;
 
   if (typeof window !== 'undefined') {
     try {
       const raw = window.localStorage.getItem(LOCAL_STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (parsed && parsed.shaderId && parsed.dspConfig && parsed.uniforms && parsed.postProcess) {
-          return {
-            activePresetName: parsed.activePresetName || defaultPreset.name,
-            activePresetSlug: parsed.activePresetSlug || null,
-            shaderId: parsed.shaderId as string,
-            dspConfig: parsed.dspConfig as DspConfig,
-            uniforms: parsed.uniforms as Record<string, number | number[]>,
-            modulations: (parsed.modulations || []) as ModulationRoute[],
-            postProcess: {
-              ...defaultPreset.postProcess,
-              ...parsed.postProcess,
-              strobeLimiter: reducedMotion ? true : Boolean(parsed.postProcess.strobeLimiter),
-            } as PostProcessConfig,
-          };
+        if (parsed && parsed.dspConfig && parsed.uniforms && parsed.postProcess) {
+          if (typeof parsed.shaderId !== 'string' || !isShaderSceneId(parsed.shaderId)) {
+            restoreNotice = `Your saved workspace uses an unknown scene (${describeSceneId(parsed.shaderId)}), so the "${defaultPreset.name}" preset was loaded instead.`;
+          } else {
+            return {
+              restoreNotice,
+              activePresetName: parsed.activePresetName || defaultPreset.name,
+              activePresetSlug: parsed.activePresetSlug || null,
+              shaderId: parsed.shaderId,
+              dspConfig: parsed.dspConfig as DspConfig,
+              uniforms: parsed.uniforms as Record<string, number | number[]>,
+              modulations: (parsed.modulations || []) as ModulationRoute[],
+              postProcess: {
+                ...defaultPreset.postProcess,
+                ...parsed.postProcess,
+                strobeLimiter: reducedMotion ? true : Boolean(parsed.postProcess.strobeLimiter),
+              } as PostProcessConfig,
+            };
+          }
         }
       }
     } catch {
@@ -194,6 +324,7 @@ function loadInitialWorkspace() {
   }
 
   return {
+    restoreNotice,
     activePresetName: defaultPreset.name,
     activePresetSlug: defaultPreset.slug || null,
     shaderId: defaultPreset.shaderId,
@@ -210,7 +341,7 @@ function loadInitialWorkspace() {
 function persistWorkspace(state: {
   activePresetName: string;
   activePresetSlug: string | null;
-  shaderId: string;
+  shaderId: ShaderSceneId;
   dspConfig: DspConfig;
   uniforms: Record<string, number | number[]>;
   modulations: ModulationRoute[];
@@ -237,7 +368,8 @@ export interface StudioToast {
 interface StudioStoreState {
   activePresetName: string;
   activePresetSlug: string | null;
-  shaderId: string;
+  /** Always a registered scene: every way in (restore, presets, the selector) is checked. */
+  shaderId: ShaderSceneId;
   dspConfig: DspConfig;
   uniforms: Record<string, number | number[]>;
   modulations: ModulationRoute[];
@@ -250,9 +382,16 @@ interface StudioStoreState {
   rightDrawerOpen: boolean;
   activeModal: 'none' | 'audio' | 'save' | 'export';
   uploadedTrackName: string | null;
+  /** True while an offline render owns the canvas; locks shortcuts and modal dismissal. */
+  offlineRenderActive: boolean;
+  /** Export format of the offline renderer (aspect, size, bitrate). */
+  offlineRenderPresetId: OfflineRenderPresetId;
+  /** Previews the selected preset's framing on the live canvas, with dark bars around it. */
+  showFrameGuide: boolean;
   toasts: StudioToast[];
 
   // Actions
+  /** Switches scene; an unregistered ID is refused with an error toast. */
   setShaderScene: (shaderId: string) => void;
   setUniform: (key: string, value: number | number[]) => void;
   resetUniformToDefault: (key: string) => void;
@@ -261,7 +400,11 @@ interface StudioStoreState {
   addModulation: (route?: Partial<ModulationRoute>) => void;
   updateModulation: (id: string, patch: Partial<ModulationRoute>) => void;
   removeModulation: (id: string) => void;
-  loadPreset: (preset: StudioPreset) => void;
+  /**
+   * Loads a patch. Returns false, after an error toast, if its scene is not registered: patches
+   * from the database or a shared link are only typed, not checked, until they reach here.
+   */
+  loadPreset: (preset: StudioPreset) => boolean;
 
   setPerformanceMode: (enabled: boolean) => void;
   togglePerformanceMode: () => void;
@@ -270,12 +413,15 @@ interface StudioStoreState {
   setRightTab: (tab: 'inspector' | 'matrix' | 'post') => void;
   setActiveModal: (modal: 'none' | 'audio' | 'save' | 'export') => void;
   setUploadedTrackName: (name: string | null) => void;
+  setOfflineRenderActive: (active: boolean) => void;
+  setOfflineRenderPresetId: (id: OfflineRenderPresetId) => void;
+  setShowFrameGuide: (show: boolean) => void;
   setActivePresetMeta: (name: string, slug: string | null) => void;
   pushToast: (kind: StudioToastKind, message: string) => void;
   dismissToast: (id: string) => void;
 }
 
-const initial = loadInitialWorkspace();
+const { restoreNotice, ...initial } = loadInitialWorkspace();
 
 export const useStudioStore = create<StudioStoreState>((set, get) => ({
   ...initial,
@@ -285,11 +431,17 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   rightDrawerOpen: true,
   activeModal: 'none',
   uploadedTrackName: null,
+  offlineRenderActive: false,
+  offlineRenderPresetId: '16x9',
+  showFrameGuide: false,
   toasts: [],
 
   setShaderScene: (shaderId) => {
-    const scene = SHADER_SCENES.find((s) => s.id === shaderId);
-    if (!scene) return;
+    if (!isShaderSceneId(shaderId)) {
+      get().pushToast('error', `Unknown scene ${describeSceneId(shaderId)}; the current scene was kept.`);
+      return;
+    }
+    const scene = SHADER_SCENE_BY_ID[shaderId];
     const currentUniforms = { ...get().uniforms };
     for (const p of scene.parameters) {
       if (!(p.key in currentUniforms)) {
@@ -310,8 +462,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   },
 
   resetUniformToDefault: (key) => {
-    const scene = SHADER_SCENES.find((s) => s.id === get().shaderId);
-    const def = scene?.parameters.find((p) => p.key === key);
+    const def = SHADER_SCENE_BY_ID[get().shaderId].parameters.find((p) => p.key === key);
     if (!def) return;
     const val = Array.isArray(def.defaultValue) ? [...def.defaultValue] : def.defaultValue;
     set((s) => ({
@@ -335,7 +486,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
     const newRoute: ModulationRoute = {
       id,
       source: partial?.source || 'uSub',
-      target: partial?.target || 'uDisplacement',
+      target: partial?.target || defaultModulationTarget(get().shaderId),
       amount: partial?.amount ?? 0.5,
       curve: partial?.curve || 'linear',
       sensitivity: partial?.sensitivity ?? 1.0,
@@ -361,16 +512,25 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   },
 
   loadPreset: (preset) => {
+    const shaderId: unknown = preset.shaderId;
+    if (typeof shaderId !== 'string' || !isShaderSceneId(shaderId)) {
+      get().pushToast(
+        'error',
+        `"${preset.name}" uses an unknown scene (${describeSceneId(shaderId)}), so it was not loaded.`
+      );
+      return false;
+    }
     set({
       activePresetName: preset.name,
       activePresetSlug: preset.slug || null,
-      shaderId: preset.shaderId,
+      shaderId,
       dspConfig: { ...preset.dspConfig },
       uniforms: structuredClone(preset.uniforms),
       modulations: structuredClone(preset.modulations),
       postProcess: { ...preset.postProcess },
     });
     persistWorkspace(get());
+    return true;
   },
 
   setPerformanceMode: (enabled) => set({ performanceMode: enabled }),
@@ -380,6 +540,12 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   setRightTab: (tab) => set({ rightTab: tab, rightDrawerOpen: true }),
   setActiveModal: (modal) => set({ activeModal: modal }),
   setUploadedTrackName: (name) => set({ uploadedTrackName: name }),
+  setOfflineRenderActive: (active) => set({ offlineRenderActive: active }),
+  // The preset is part of what a render reads, so it cannot change while one runs
+  setOfflineRenderPresetId: (id) => {
+    if (!get().offlineRenderActive) set({ offlineRenderPresetId: id });
+  },
+  setShowFrameGuide: (show) => set({ showFrameGuide: show }),
   setActivePresetMeta: (name, slug) => {
     set({ activePresetName: name, activePresetSlug: slug });
     persistWorkspace(get());
@@ -404,3 +570,8 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
     }));
   },
 }));
+
+if (restoreNotice) {
+  console.warn(`[studio] ${restoreNotice}`);
+  useStudioStore.getState().pushToast('error', restoreNotice);
+}

@@ -3,10 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Eye, Info, Volume2, VolumeX, X } from 'lucide-react';
 import { studioAudioEngine } from './audio/audioEngine';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import type { OfflineRenderBridge } from './components/OfflineRenderPanel';
+import { OFFLINE_RENDER_PRESETS } from './export/offlineVideoRenderer';
 import { PresetDrawer } from './components/PresetDrawer';
 import { RightStudioDrawer } from './components/RightStudioDrawer';
 import { StudioModals } from './components/StudioModals';
@@ -14,12 +16,13 @@ import { TransportTelemetryBar } from './components/TransportTelemetryBar';
 import { FACTORY_PRESETS, useStudioStore } from './store/studioStore';
 import type { StudioPreset } from './types/studio';
 import { StudioWebGLRenderer } from './webgl/renderer';
-import { SHADER_SCENES, SHADER_SCENE_BY_ID } from './webgl/shaders';
+import { SHADER_SCENE_BY_ID } from './webgl/shaders';
 
 function StudioWorkspace() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<StudioWebGLRenderer | null>(null);
   const exportLockRef = useRef<boolean>(false);
+  const liveLoopRef = useRef<{ pause: () => void; resume: () => void } | null>(null);
 
   const [audioReady, setAudioReady] = useState(
     () => studioAudioEngine.getContextState() === 'running'
@@ -85,7 +88,7 @@ function StudioWorkspace() {
           );
           return;
         }
-        loadPreset(data.preset);
+        if (!loadPreset(data.preset)) return;
         studioAudioEngine.applyFftSize(data.preset.dspConfig.fftSize);
         studioAudioEngine.setInputGainDb(data.preset.dspConfig.inputGainDb);
       } catch (err: unknown) {
@@ -123,8 +126,10 @@ function StudioWorkspace() {
     let rafId = 0;
     let prevTimeMs = performance.now();
     let elapsedSec = 0;
+    let paused = false;
 
     const loop = (nowMs: number) => {
+      if (paused) return;
       rafId = requestAnimationFrame(loop);
 
       // Pause rendering when background tab is hidden unless an active video export is running
@@ -148,7 +153,17 @@ function StudioWorkspace() {
         state.postProcess.strobeLimiter
       );
 
-      const scene = SHADER_SCENE_BY_ID[state.shaderId] || SHADER_SCENES[0];
+      // The store only ever holds registered scene IDs, so this lookup always finds the scene
+      const scene = SHADER_SCENE_BY_ID[state.shaderId];
+
+      // Frame guide: preview the offline export's framing. Off during real-time capture, which
+      // records the canvas as it is and must not record the guide bars.
+      const framePreset = OFFLINE_RENDER_PRESETS[state.offlineRenderPresetId];
+      renderer.setPreviewFrameAspect(
+        state.showFrameGuide && !exportLockRef.current && framePreset
+          ? framePreset.width / framePreset.height
+          : 0
+      );
 
       renderer.renderFrame(
         scene,
@@ -163,12 +178,40 @@ function StudioWorkspace() {
 
     rafId = requestAnimationFrame(loop);
 
+    // Lets the offline renderer take exclusive ownership of the canvas and GL pipeline
+    liveLoopRef.current = {
+      pause: () => {
+        if (paused) return;
+        paused = true;
+        cancelAnimationFrame(rafId);
+      },
+      resume: () => {
+        if (!paused) return;
+        paused = false;
+        // Restart the dt clock so the gap is not fed into envelopes or DRS
+        prevTimeMs = performance.now();
+        rafId = requestAnimationFrame(loop);
+      },
+    };
+
     return () => {
+      paused = true;
       cancelAnimationFrame(rafId);
+      liveLoopRef.current = null;
       renderer.dispose();
       rendererRef.current = null;
     };
   }, []);
+
+  const offlineRenderBridge = useMemo<OfflineRenderBridge>(
+    () => ({
+      getRenderer: () => rendererRef.current,
+      getCanvas: () => canvasRef.current,
+      pauseLivePreview: () => liveLoopRef.current?.pause(),
+      resumeLivePreview: () => liveLoopRef.current?.resume(),
+    }),
+    []
+  );
 
   const handleEnsureAudioStarted = useCallback(async () => {
     const cfg = useStudioStore.getState().dspConfig;
@@ -176,9 +219,12 @@ function StudioWorkspace() {
     setAudioReady(studioAudioEngine.getContextState() === 'running');
   }, []);
 
-  // Studio Keyboard Shortcuts (Space, H, F, 1–4, Escape)
+  // Studio Keyboard Shortcuts (Space, H, F, 1–7 factory presets, Escape)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // An offline render owns the canvas and audio: only its Cancel button may interrupt it
+      if (useStudioStore.getState().offlineRenderActive) return;
+
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -210,11 +256,9 @@ function StudioWorkspace() {
       } else if (e.key === 'Escape') {
         setActiveModal('none');
         setPerformanceMode(false);
-      } else if (['1', '2', '3', '4'].includes(e.key)) {
-        const idx = Number(e.key) - 1;
-        const preset = FACTORY_PRESETS[idx];
-        if (preset) {
-          loadPreset(preset);
+      } else if (e.key.length === 1 && e.key >= '1' && e.key <= '9') {
+        const preset = FACTORY_PRESETS[Number(e.key) - 1];
+        if (preset && loadPreset(preset)) {
           studioAudioEngine.applyFftSize(preset.dspConfig.fftSize);
           studioAudioEngine.setInputGainDb(preset.dspConfig.inputGainDb);
           if (window.location.pathname.startsWith('/p/')) {
@@ -240,7 +284,7 @@ function StudioWorkspace() {
 
   const handleForkPreset = useCallback(
     (preset: StudioPreset) => {
-      loadPreset(preset);
+      if (!loadPreset(preset)) return;
       setForkTarget(preset);
       setActiveModal('save');
     },
@@ -462,6 +506,7 @@ function StudioWorkspace() {
         forkTarget={forkTarget}
         onClearForkTarget={() => setForkTarget(null)}
         onSetExportLockResolution={handleSetExportLock}
+        offlineRenderBridge={offlineRenderBridge}
       />
     </div>
   );

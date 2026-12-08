@@ -1,7 +1,7 @@
 import React from 'react';
 import { Plus, RotateCcw, ShieldCheck, Trash2, X } from 'lucide-react';
 import { useStudioStore } from '../store/studioStore';
-import { SHADER_SCENES } from '../webgl/shaders';
+import { SHADER_SCENES, SHADER_SCENE_BY_ID } from '../webgl/shaders';
 import { studioAudioEngine } from '../audio/audioEngine';
 import { RotaryKnob } from './RotaryKnob';
 import type {
@@ -74,7 +74,7 @@ export const RightStudioDrawer: React.FC = () => {
 
   if (performanceMode || !rightDrawerOpen) return null;
 
-  const activeScene = SHADER_SCENES.find((s) => s.id === shaderId) || SHADER_SCENES[0];
+  const activeScene = SHADER_SCENE_BY_ID[shaderId];
   const floatParams = activeScene.parameters.filter((p) => p.type === 'float');
   const colorParams = activeScene.parameters.filter((p) => p.type === 'color');
 
@@ -380,6 +380,11 @@ export const RightStudioDrawer: React.FC = () => {
                             {tgt.label}
                           </option>
                         ))}
+                        {/* Scenes expose different parameters: name a route the active scene
+                            ignores instead of showing it under some other target */}
+                        {!modulatableTargets.some((tgt) => tgt.key === route.target) && (
+                          <option value={route.target}>{route.target} (not in this scene)</option>
+                        )}
                       </select>
                     </div>
                   </div>

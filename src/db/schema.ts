@@ -8,6 +8,7 @@ import {
   text,
   timestamp,
 } from 'drizzle-orm/pg-core';
+import type { ShaderSceneId } from '../shared/sceneRegistry';
 
 export interface DspConfigRecord {
   fftSize: 1024 | 2048 | 4096;
@@ -64,7 +65,8 @@ export const presets = pgTable('presets', {
   authorName: text('author_name').notNull(),
   name: text('name').notNull(),
   description: text('description'),
-  shaderId: text('shader_id').notNull(),
+  // Plain text in PostgreSQL (no migration needed); typed as a registered scene ID in code
+  shaderId: text('shader_id').$type<ShaderSceneId>().notNull(),
   version: text('version').notNull().default('1.0'),
   dspConfig: jsonb('dsp_config').$type<DspConfigRecord>().notNull(),
   uniforms: jsonb('uniforms').$type<Record<string, number | number[]>>().notNull(),
