@@ -8,6 +8,7 @@ import { ColorGradeControls, OverlayBrandingSection } from './GradeOverlayContro
 import { DspCrossoversPanel } from './DspCrossoversPanel';
 import { useAutomatedMacro, useLiveMidiVersion } from './useAutomatedMacro';
 import { MidiPanel } from './MidiPanel';
+import { FactoryPresetBrowser } from './FactoryPresetBrowser';
 import { liveMidiMacros } from '../midi/liveMidiMacros';
 import { formatHz } from '../shared/dspConfig';
 import type {
@@ -188,6 +189,8 @@ export const RightStudioDrawer: React.FC = () => {
       <div className="flex-1 overflow-y-auto px-5 py-4 space-y-6">
         {rightTab === 'inspector' && (
           <>
+            <FactoryPresetBrowser />
+
             {/* Shader Architecture Selector */}
             <section className="space-y-2.5">
               <div className="flex items-center justify-between">

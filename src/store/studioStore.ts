@@ -527,8 +527,10 @@ interface StudioStoreState {
    * Loads a patch in one store update. Returns false, after an error toast, if its scene is not
    * registered (patches from the database or a shared link are only typed, not checked, until
    * they reach here), and returns false without changes while an offline render runs.
+   * keepSession keeps the session's overlay text, timeline and Safe Mode (strobe limiter), for
+   * looks such as the factory library that carry no branding or arrangement of their own.
    */
-  loadPreset: (preset: StudioPreset) => boolean;
+  loadPreset: (preset: StudioPreset, options?: { keepSession?: boolean }) => boolean;
 
   setPerformanceMode: (enabled: boolean) => void;
   togglePerformanceMode: () => void;
@@ -740,7 +742,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
     persistWorkspace(get());
   },
 
-  loadPreset: (preset) => {
+  loadPreset: (preset, options) => {
     // The render snapshotted the patch it is exporting; the live store must not change under it
     if (get().offlineRenderActive) return false;
     const shaderId: unknown = preset.shaderId;
@@ -751,6 +753,15 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
       );
       return false;
     }
+    const current = get().postProcess;
+    const storedPost: StoredPostProcessConfig = options?.keepSession
+      ? {
+          ...preset.postProcess,
+          overlay: current.overlay,
+          timeline: current.timeline,
+          strobeLimiter: current.strobeLimiter,
+        }
+      : preset.postProcess;
     set((s) => ({
       activePresetName: preset.name,
       activePresetSlug: preset.slug || null,
@@ -760,7 +771,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
       uniforms: structuredClone(preset.uniforms),
       modulations: structuredClone(preset.modulations),
       // Older patches have no grade or overlay: they load Neutral with the overlay off
-      postProcess: normalizePostProcess(preset.postProcess),
+      postProcess: normalizePostProcess(storedPost),
       presetLoadSerial: s.presetLoadSerial + 1,
     }));
     persistWorkspace(get());
