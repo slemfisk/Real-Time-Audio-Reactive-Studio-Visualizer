@@ -1,4 +1,5 @@
 import type { ShaderSceneModule } from '../types/studio';
+import { COMMON_UBO_HEADER } from './shaderCommon';
 
 export const FULLSCREEN_VERTEX_SHADER = `#version 300 es
 precision highp float;
@@ -12,54 +13,6 @@ void main() {
   );
   vUv = pos * 0.5 + 0.5;
   gl_Position = vec4(pos, 0.0, 1.0);
-}
-`;
-
-const COMMON_UBO_HEADER = `#version 300 es
-precision highp float;
-
-in vec2 vUv;
-out vec4 fragColor;
-
-layout(std140) uniform StudioAudioUBO {
-  float uTime;          // offset 0
-  float uDeltaTime;     // offset 4
-  vec2  uResolution;    // offset 8
-  float uSub;           // offset 16
-  float uBass;          // offset 20
-  float uLowMid;        // offset 24
-  float uMid;           // offset 28
-  float uHighMid;       // offset 32
-  float uAir;           // offset 36
-  float uRms;           // offset 40
-  float uPeak;          // offset 44
-  float uBeatPulse;     // offset 48
-  float uStereoWidth;   // offset 52
-};
-
-uniform sampler2D uAudioTex;   // Row 0 (y=0.25): FFT Spectrum, Row 1 (y=0.75): Waveform
-uniform sampler2D uPrevFrame;  // Ping-pong FBO previous frame
-
-uniform vec3  uBaseColor;
-uniform vec3  uAccentColor;
-uniform float uDisplacement;
-uniform float uComplexity;
-uniform float uSymmetry;
-uniform float uHueShift;
-uniform float uFeedbackMix;
-
-vec3 shiftHue(vec3 col, float shift) {
-  const vec3 k = vec3(0.57735, 0.57735, 0.57735);
-  float cosAngle = cos(shift * 6.2831853);
-  return vec3(col * cosAngle + cross(k, col) * sin(shift * 6.2831853) + k * dot(k, col) * (1.0 - cosAngle));
-}
-
-float sampleSpectrum(float x) {
-  return texture(uAudioTex, vec2(clamp(x, 0.002, 0.998), 0.25)).r;
-}
-
-float sampleWaveform(float x) {
-  return texture(uAudioTex, vec2(clamp(x, 0.002, 0.998), 0.75)).r * 2.0 - 1.0;
 }
 `;
 
@@ -90,8 +43,7 @@ float gyroid(vec3 p) {
 }
 
 void main() {
-  vec2 aspect = vec2(uResolution.x / max(1.0, uResolution.y), 1.0);
-  vec2 p = (vUv * 2.0 - 1.0) * aspect;
+  vec2 p = frameCoord(vUv);
 
   // Optional stereo-reactive bilateral fold
   vec2 folded = mix(p, vec2(abs(p.x), p.y), uSymmetry * (0.45 + 0.55 * uStereoWidth));
@@ -132,9 +84,10 @@ void main() {
   col += mix(accent, vec3(1.0), 0.45) * oscLine * (0.55 + uPeak * 0.8);
   col += accent * subRing * (0.4 + uBeatPulse * 0.7);
 
-  // Advected feedback read from ping-pong FBO
+  // Advected feedback read from ping-pong FBO. The radial flow is converted per axis, so trails
+  // spread evenly instead of smearing along the frame's long side (most visible on 9:16).
   vec2 flowDir = normalize(p + vec2(0.0001)) * (0.0025 + uSub * 0.006 * uDisplacement);
-  vec2 fbUv = clamp(vUv - flowDir + vec2(n1, n2) * 0.0018, 0.002, 0.998);
+  vec2 fbUv = clamp(vUv + shortSideToUv(vec2(n1, n2) * 0.0018 - flowDir), 0.002, 0.998);
   vec3 prev = texture(uPrevFrame, fbUv).rgb;
 
   vec3 combined = max(col, prev * uFeedbackMix * 0.96);
@@ -202,11 +155,17 @@ vec3 calcNormal(vec3 p) {
 }
 
 void main() {
-  vec2 aspect = vec2(uResolution.x / max(1.0, uResolution.y), 1.0);
-  vec2 uv = (vUv * 2.0 - 1.0) * aspect;
+  // The short side gets the fixed field of view. The resonator is composed for 16:9, where its
+  // widest pose reaches ~1.07 short-side units from the centre on a kick, past the +-1 a 1:1 or
+  // 9:16 frame shows. Frames narrower than 16:9 widen the camera's view by up to 22% so it
+  // never clips there; 16:9 and wider frames are unchanged. The 2D background layers keep the
+  // plain frame coordinates.
+  vec2 uv = frameCoord(vUv);
+  float frameAspectRatio = uResolution.x / max(1.0, uResolution.y);
+  float narrowFit = mix(1.22, 1.0, smoothstep(1.0, 16.0 / 9.0, frameAspectRatio));
 
   vec3 ro = vec3(0.0, 0.25, 3.15 - uBeatPulse * 0.18);
-  vec3 rd = normalize(vec3(uv, -1.65));
+  vec3 rd = normalize(vec3(uv * narrowFit, -1.65));
 
   float t = 0.0;
   float glowAcc = 0.0;
@@ -277,8 +236,7 @@ void main() {
     ],
     fragmentSource: `${COMMON_UBO_HEADER}
 void main() {
-  vec2 aspect = vec2(uResolution.x / max(1.0, uResolution.y), 1.0);
-  vec2 p = (vUv * 2.0 - 1.0) * aspect;
+  vec2 p = frameCoord(vUv);
 
   vec3 accent = shiftHue(uAccentColor, uHueShift);
   vec3 peakAmber = vec3(0.96, 0.62, 0.04);
@@ -327,8 +285,8 @@ void main() {
   float halo = 0.0035 / (0.003 + abs(ringR - targetR) * 14.0);
   col += mix(accent, vec3(1.0), 0.35) * halo * (0.5 + uBeatPulse * 0.8);
 
-  // Upward waterfall trail via FBO feedback
-  vec2 wfUv = clamp(vUv - vec2(0.0, 0.0035 + uSub * 0.002), 0.002, 0.998);
+  // Upward waterfall trail via FBO feedback, scrolling the same pixels per frame on every aspect
+  vec2 wfUv = clamp(vUv - shortSideToUv(vec2(0.0, 0.0035 + uSub * 0.002)), 0.002, 0.998);
   vec3 prev = texture(uPrevFrame, wfUv).rgb;
   col = mix(col, max(col, prev * 0.93), uFeedbackMix * 0.72);
 
@@ -353,8 +311,7 @@ void main() {
     ],
     fragmentSource: `${COMMON_UBO_HEADER}
 void main() {
-  vec2 aspect = vec2(uResolution.x / max(1.0, uResolution.y), 1.0);
-  vec2 p = (vUv * 2.0 - 1.0) * aspect;
+  vec2 p = frameCoord(vUv);
 
   float r = length(p);
   float spec = sampleSpectrum(clamp(r * 0.65, 0.01, 0.99));
@@ -484,6 +441,8 @@ float ign(vec2 pixel) {
 }
 
 void main() {
+  // Vignette and chromatic aberration are lens effects measured in UV on purpose: like a real
+  // sensor crop they follow the frame edges, so 9:16 and 1:1 exports darken their own corners
   vec2 centered = vUv - 0.5;
   float radial = dot(centered, centered);
 

@@ -9,11 +9,56 @@ import type {
 } from '../types/studio';
 import type { StudioWebGLRenderer } from '../webgl/renderer';
 
-export const OFFLINE_RENDER_WIDTH = 1920;
-export const OFFLINE_RENDER_HEIGHT = 1080;
 export const OFFLINE_RENDER_FPS = 60;
-export const OFFLINE_VIDEO_BITRATE = 16_000_000;
 export const OFFLINE_AUDIO_BITRATE = 192_000;
+
+export type OfflineRenderPresetId = '16x9' | '9x16' | '1x1';
+
+/** An export format. Every preset renders at DPR 1, 60 fps, H.264 High (avc1.64002a first). */
+export interface OfflineRenderPreset {
+  id: OfflineRenderPresetId;
+  /** Aspect ratio as shown on the selector, e.g. "9:16". */
+  aspectLabel: string;
+  name: string;
+  usage: string;
+  /** Coded size in pixels: the canvas, the FBOs, the encoder and the MP4 track all use it. */
+  width: number;
+  height: number;
+  videoBitrate: number;
+}
+
+export const OFFLINE_RENDER_PRESETS: Readonly<Record<OfflineRenderPresetId, OfflineRenderPreset>> = {
+  '16x9': {
+    id: '16x9',
+    aspectLabel: '16:9',
+    name: 'Landscape',
+    usage: 'YouTube / Studio',
+    width: 1920,
+    height: 1080,
+    videoBitrate: 16_000_000,
+  },
+  '9x16': {
+    id: '9x16',
+    aspectLabel: '9:16',
+    name: 'Vertical',
+    usage: 'Reels / TikTok / Spotify Canvas',
+    width: 1080,
+    height: 1920,
+    videoBitrate: 16_000_000,
+  },
+  '1x1': {
+    id: '1x1',
+    aspectLabel: '1:1',
+    name: 'Square',
+    usage: 'Feed / Release Cover',
+    width: 1080,
+    height: 1080,
+    videoBitrate: 12_000_000,
+  },
+};
+
+/** Selector order. */
+export const OFFLINE_RENDER_PRESET_IDS: readonly OfflineRenderPresetId[] = ['16x9', '9x16', '1x1'];
 
 const KEYFRAME_INTERVAL_FRAMES = 120; // one IDR every 2 s
 const MAX_VIDEO_ENCODE_QUEUE = 4;
@@ -35,16 +80,20 @@ const MAX_PENDING_DISK_BYTES = 2 * DISK_WRITE_CHUNK_BYTES;
  */
 export const LARGE_IN_MEMORY_RENDER_BYTES = 384 * 1024 * 1024;
 
-export function estimateOfflineRenderBytes(durationSeconds: number): number {
-  return (durationSeconds * (OFFLINE_VIDEO_BITRATE + OFFLINE_AUDIO_BITRATE)) / 8;
+/** Expected MP4 size: the preset's video bitrate plus the audio bitrate, over the duration. */
+export function estimateOfflineRenderBytes(durationSeconds: number, videoBitrate: number): number {
+  return (durationSeconds * (videoBitrate + OFFLINE_AUDIO_BITRATE)) / 8;
 }
 
 /**
- * H.264 High profile. Level 4.2 (…2a) is the lowest level whose macroblock rate covers
- * 1080p60; level 4.0 (…28) is tried second because some encoders accept it regardless.
- * Main 4.2 is the last resort for encoders without High profile.
+ * H.264 candidates, tried in order at the preset's exact size (hardware first, then software):
+ * - High 4.2 (…2a): the lowest level that covers every preset at 60 fps. 1920x1080 and 1080x1920
+ *   are both 8160 macroblocks (≤ 8704 per frame; × 60 = 489,600 ≤ 522,240 per second).
+ * - High 5.0 (…32): for encoders that refuse 4.2 at a portrait size.
+ * - High 4.0 (…28): its rate limit is below 1080p60, but some encoders accept it regardless.
+ * - Main 4.2 (…2a): last resort for encoders without High profile.
  */
-const VIDEO_CODEC_CANDIDATES = ['avc1.64002a', 'avc1.640028', 'avc1.4d002a'] as const;
+const VIDEO_CODEC_CANDIDATES = ['avc1.64002a', 'avc1.640032', 'avc1.640028', 'avc1.4d002a'] as const;
 
 type AccelerationPreference = 'prefer-hardware' | 'prefer-software';
 
@@ -102,6 +151,7 @@ export type OfflineRenderOutput =
 
 export interface OfflineRenderResult {
   output: OfflineRenderOutput;
+  preset: OfflineRenderPreset;
   totalFrames: number;
   durationSeconds: number;
   videoCodec: string;
@@ -155,9 +205,9 @@ export function isDirectToDiskSupported(): boolean {
   return typeof window !== 'undefined' && typeof window.showSaveFilePicker === 'function';
 }
 
-export function buildOfflineRenderFilename(date = new Date()): string {
-  const stamp = date.toISOString().slice(0, 19).replace(/[:T]/g, '-');
-  return `vektor-dsp-1080p60-${stamp}.mp4`;
+/** E.g. `vektor-dsp-9x16-1080x1920-60fps.mp4`, for both the save dialog and the Blob download. */
+export function buildOfflineRenderFilename(preset: OfflineRenderPreset): string {
+  return `vektor-dsp-${preset.id}-${preset.width}x${preset.height}-${OFFLINE_RENDER_FPS}fps.mp4`;
 }
 
 /**
@@ -165,12 +215,12 @@ export function buildOfflineRenderFilename(date = new Date()): string {
  * any await: the dialog needs the click's transient user activation, which async setup such as
  * decoding the stem would outlast. Rejects with an AbortError if the user dismisses the dialog.
  */
-export function pickOfflineRenderFile(): Promise<FileSystemFileHandle> {
+export function pickOfflineRenderFile(preset: OfflineRenderPreset): Promise<FileSystemFileHandle> {
   if (!window.showSaveFilePicker) {
     return Promise.reject(new Error('This browser cannot save files directly to disk.'));
   }
   return window.showSaveFilePicker({
-    suggestedName: buildOfflineRenderFilename(),
+    suggestedName: buildOfflineRenderFilename(preset),
     id: 'vektor-offline-render',
     startIn: 'videos',
     excludeAcceptAllOption: true,
@@ -362,16 +412,21 @@ class DiskWriteSink {
   }
 }
 
-async function probeVideoEncoders(): Promise<VideoEncodePlan[]> {
+/**
+ * One plan per acceleration tier: the first candidate the browser accepts at the preset's size
+ * and bitrate. If hardware 4.2 is refused (e.g. for 1080x1920), hardware 5.0 is next; a hardware
+ * plan that fails while encoding is retried with the software plan.
+ */
+async function probeVideoEncoders(preset: OfflineRenderPreset): Promise<VideoEncodePlan[]> {
   const plans: VideoEncodePlan[] = [];
   const preferences: AccelerationPreference[] = ['prefer-hardware', 'prefer-software'];
   for (const acceleration of preferences) {
     for (const codec of VIDEO_CODEC_CANDIDATES) {
       const config: VideoEncoderConfig = {
         codec,
-        width: OFFLINE_RENDER_WIDTH,
-        height: OFFLINE_RENDER_HEIGHT,
-        bitrate: OFFLINE_VIDEO_BITRATE,
+        width: preset.width,
+        height: preset.height,
+        bitrate: preset.videoBitrate,
         framerate: OFFLINE_RENDER_FPS,
         hardwareAcceleration: acceleration,
         latencyMode: 'quality',
@@ -453,6 +508,7 @@ interface EncodePassContext {
   host: OfflineRenderHost;
   analyzer: OfflineAudioAnalyzer;
   patch: OfflinePatchSnapshot;
+  preset: OfflineRenderPreset;
   videoPlan: VideoEncodePlan;
   audioPlan: AudioEncodePlan;
   encodeAudio: AudioBuffer;
@@ -474,6 +530,7 @@ async function runEncodePass(ctx: EncodePassContext): Promise<OfflineRenderOutpu
     host,
     analyzer,
     patch,
+    preset,
     videoPlan,
     audioPlan,
     encodeAudio,
@@ -516,18 +573,21 @@ async function runEncodePass(ctx: EncodePassContext): Promise<OfflineRenderOutpu
     const target = disk ? disk.createMuxerTarget() : new ArrayBufferTarget();
     const muxer = new Muxer({
       target,
-      // frameRate makes the track timescale 60, so every sample is exactly one tick: true CFR 60.00
+      // frameRate makes the track timescale 60, so every sample is exactly one tick: true CFR 60.00.
+      // The track size must equal the encoder's coded size, which is the preset's exact size.
       video: {
         codec: 'avc',
-        width: OFFLINE_RENDER_WIDTH,
-        height: OFFLINE_RENDER_HEIGHT,
+        width: preset.width,
+        height: preset.height,
         frameRate: fps,
       },
       audio: { codec: audioPlan.muxerCodec, numberOfChannels: channels, sampleRate },
       // On disk, samples are written as they arrive and the index goes at the end, so only the
       // write buffers stay in RAM. In memory, the index goes first while the file is small.
       fastStart:
-        !disk && estimateOfflineRenderBytes(totalFrames / fps) <= LARGE_IN_MEMORY_RENDER_BYTES
+        !disk &&
+        estimateOfflineRenderBytes(totalFrames / fps, preset.videoBitrate) <=
+          LARGE_IN_MEMORY_RENDER_BYTES
           ? 'in-memory'
           : false,
       firstTimestampBehavior: 'strict',
@@ -696,7 +756,7 @@ async function runEncodePass(ctx: EncodePassContext): Promise<OfflineRenderOutpu
     const { buffer } = target as ArrayBufferTarget;
     return {
       kind: 'memory',
-      filename: buildOfflineRenderFilename(),
+      filename: buildOfflineRenderFilename(preset),
       bytes: buffer.byteLength,
       blob: new Blob([buffer], { type: 'video/mp4' }),
     };
@@ -722,12 +782,13 @@ async function runEncodePass(ctx: EncodePassContext): Promise<OfflineRenderOutpu
 }
 
 /**
- * Renders the whole stem to a 1920x1080 60 fps H.264 + AAC MP4, frame by frame, independent
- * of wall-clock speed: heavy shaders take longer to export but never drop or duplicate frames.
+ * Renders the whole stem to a 60 fps H.264 + AAC MP4 at the preset's exact size (1920x1080,
+ * 1080x1920 or 1080x1080), frame by frame, independent of wall-clock speed: heavy shaders take
+ * longer to export but never drop or duplicate frames.
  *
  * While it runs, the live rAF loop is paused, stem playback is silenced, and the canvas is
- * owned by the offline session. All of that is restored in `finally`, on success, error or
- * cancel.
+ * owned by the offline session. All of that, including the live canvas size and DPR scale, is
+ * restored in `finally`, on success, error or cancel.
  *
  * A 'disk' destination is written through a writable this function opens and always closes
  * (success) or aborts (cancel, error). The handle itself stays the caller's: after a failed
@@ -737,6 +798,7 @@ export async function renderOfflineVideo(
   host: OfflineRenderHost,
   audioBuffer: AudioBuffer,
   patch: OfflinePatchSnapshot,
+  preset: OfflineRenderPreset,
   destination: OfflineRenderDestination,
   onProgress: (progress: OfflineRenderProgress) => void,
   signal: AbortSignal
@@ -781,10 +843,11 @@ export async function renderOfflineVideo(
 
   report(0, 'preparing', true);
 
-  const videoPlans = await probeVideoEncoders();
+  const size = `${preset.width}x${preset.height}`;
+  const videoPlans = await probeVideoEncoders(preset);
   if (videoPlans.length === 0) {
     throw new Error(
-      'This browser cannot encode 1920x1080 @ 60 fps H.264 (hardware or software). Try a current Chrome or Edge.'
+      `This browser cannot encode ${size} @ 60 fps H.264 (hardware or software). Try a current Chrome or Edge.`
     );
   }
   const audioPlan = await probeAudioEncoder(audioBuffer);
@@ -813,9 +876,9 @@ export async function renderOfflineVideo(
   const restorePlayback = studioAudioEngine.suspendPlaybackForOfflineRender();
 
   try {
-    if (!host.renderer.beginOfflineSession(OFFLINE_RENDER_WIDTH, OFFLINE_RENDER_HEIGHT)) {
+    if (!host.renderer.beginOfflineSession({ width: preset.width, height: preset.height })) {
       throw new Error(
-        'Could not allocate the 1920x1080 render targets (WebGL2 context lost or out of GPU memory).'
+        `Could not allocate the ${size} render targets (WebGL2 context lost or out of GPU memory).`
       );
     }
 
@@ -828,6 +891,7 @@ export async function renderOfflineVideo(
           host,
           analyzer,
           patch,
+          preset,
           videoPlan,
           audioPlan,
           encodeAudio,
@@ -844,6 +908,7 @@ export async function renderOfflineVideo(
         }
         return {
           output,
+          preset,
           totalFrames,
           durationSeconds: audioBuffer.duration,
           videoCodec: videoPlan.config.codec,

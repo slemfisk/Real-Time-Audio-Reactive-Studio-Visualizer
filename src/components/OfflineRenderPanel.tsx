@@ -14,9 +14,8 @@ import {
   LARGE_IN_MEMORY_RENDER_BYTES,
   OFFLINE_AUDIO_BITRATE,
   OFFLINE_RENDER_FPS,
-  OFFLINE_RENDER_HEIGHT,
-  OFFLINE_RENDER_WIDTH,
-  OFFLINE_VIDEO_BITRATE,
+  OFFLINE_RENDER_PRESETS,
+  OFFLINE_RENDER_PRESET_IDS,
   discardEmptyOutputFile,
   estimateOfflineRenderBytes,
   isAbortError,
@@ -25,6 +24,7 @@ import {
   pickOfflineRenderFile,
   renderOfflineVideo,
   type OfflineRenderDestination,
+  type OfflineRenderPresetId,
   type OfflineRenderProgress,
   type OfflineRenderResult,
 } from '../export/offlineVideoRenderer';
@@ -110,11 +110,99 @@ const OutputModeBadge: React.FC<{ mode: OutputMode }> = ({ mode }) =>
     </span>
   );
 
+/** A small outline of the frame shape, 24 px on its long side. */
+const AspectGlyph: React.FC<{ width: number; height: number }> = ({ width, height }) => {
+  const scale = 24 / Math.max(width, height);
+  return (
+    <span className="flex items-center justify-center w-7 h-7" aria-hidden="true">
+      <span
+        className="block rounded-[3px] border-[1.5px] border-current"
+        style={{ width: Math.round(width * scale), height: Math.round(height * scale) }}
+      />
+    </span>
+  );
+};
+
+const PresetSelector: React.FC<{
+  value: OfflineRenderPresetId;
+  onChange: (id: OfflineRenderPresetId) => void;
+  disabled: boolean;
+}> = ({ value, onChange, disabled }) => (
+  <div role="group" aria-label="Export format" className="grid grid-cols-3 gap-2">
+    {OFFLINE_RENDER_PRESET_IDS.map((id) => {
+      const preset = OFFLINE_RENDER_PRESETS[id];
+      const selected = id === value;
+      return (
+        <button
+          key={id}
+          type="button"
+          aria-pressed={selected}
+          disabled={disabled}
+          onClick={() => onChange(id)}
+          title={`${preset.name} · ${preset.usage}`}
+          className={`flex flex-col items-center gap-0.5 px-2 pt-2 pb-2.5 rounded-lg border text-center transition-colors disabled:cursor-not-allowed ${
+            selected
+              ? 'bg-cyan-500/10 border-cyan-400/60 text-cyan-200'
+              : 'bg-[#09090B] border-white/10 text-[#A1A1AA] hover:border-white/25 hover:text-white disabled:hover:border-white/10 disabled:hover:text-[#A1A1AA]'
+          } ${disabled && !selected ? 'opacity-45' : ''}`}
+        >
+          <AspectGlyph width={preset.width} height={preset.height} />
+          <span className="text-sm font-semibold leading-tight">{preset.aspectLabel}</span>
+          <span className="font-mono tabular-nums text-[11px] leading-tight">
+            {preset.width}×{preset.height}
+          </span>
+          <span className="text-[10px] leading-snug text-[#8A8A93]">{preset.usage}</span>
+        </button>
+      );
+    })}
+  </div>
+);
+
+/** On/off switch for the live preview frame guide, styled like the studio's other toggles. */
+const FrameGuideToggle: React.FC<{
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  disabled: boolean;
+  aspectLabel: string;
+}> = ({ checked, onChange, disabled, aspectLabel }) => (
+  <div className="flex items-center justify-between gap-3 px-3 py-2.5 bg-[#09090B] border border-white/8 rounded-lg">
+    <div className="min-w-0">
+      <div id="frame-guide-label" className="text-xs font-medium text-[#E4E4E7]">
+        Show Frame Guide
+      </div>
+      <p className="mt-0.5 text-[11px] leading-snug text-[#8A8A93]">
+        Previews the {aspectLabel} framing on the live canvas, with dark bars outside it. Stays on
+        after you close this dialog, so you can frame the patch before rendering.
+      </p>
+    </div>
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-labelledby="frame-guide-label"
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-45 ${
+        checked
+          ? 'bg-cyan-500/15 border-cyan-400/50 text-cyan-200'
+          : 'bg-[#09090B] border-white/12 text-[#8A8A93] hover:text-white disabled:hover:text-[#8A8A93]'
+      }`}
+    >
+      {checked ? 'On' : 'Off'}
+    </button>
+  </div>
+);
+
 export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ bridge }) => {
   const uploadedTrackName = useStudioStore((s) => s.uploadedTrackName);
   const setOfflineRenderActive = useStudioStore((s) => s.setOfflineRenderActive);
   const setActiveModal = useStudioStore((s) => s.setActiveModal);
   const pushToast = useStudioStore((s) => s.pushToast);
+  const presetId = useStudioStore((s) => s.offlineRenderPresetId);
+  const setPresetId = useStudioStore((s) => s.setOfflineRenderPresetId);
+  const showFrameGuide = useStudioStore((s) => s.showFrameGuide);
+  const setShowFrameGuide = useStudioStore((s) => s.setShowFrameGuide);
+  const preset = OFFLINE_RENDER_PRESETS[presetId];
 
   const [sourceReady, setSourceReady] = useState(() =>
     studioAudioEngine.hasOfflineRenderableSource()
@@ -130,8 +218,10 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
   const [result, setResult] = useState<OfflineRenderResult | null>(null);
   const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // Output of the current / last render: the mode, the file name on disk, and any fallback note
+  // Output of the current / last render: its format, the mode, the file name on disk, and any
+  // fallback note
   const [activeOutput, setActiveOutput] = useState<{
+    presetId: OfflineRenderPresetId;
     mode: OutputMode;
     filename: string | null;
     note: string | null;
@@ -177,7 +267,8 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
   // Display estimates only; the render derives the exact count from the decoded sample length
   const estimatedFrames =
     sourceDuration !== null ? Math.ceil(sourceDuration * OFFLINE_RENDER_FPS) : null;
-  const estimatedBytes = sourceDuration !== null ? estimateOfflineRenderBytes(sourceDuration) : null;
+  const estimatedBytes =
+    sourceDuration !== null ? estimateOfflineRenderBytes(sourceDuration, preset.videoBitrate) : null;
   const largeInMemoryRender =
     !directToDisk && estimatedBytes !== null && estimatedBytes > LARGE_IN_MEMORY_RENDER_BYTES;
 
@@ -186,8 +277,10 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
     const canvas = bridge.getCanvas();
     if (!renderer || !canvas || running || disabledReason || pickingRef.current) return;
 
+    // The format is fixed at click time: the selector is locked until this render ends
+    const renderPreset = OFFLINE_RENDER_PRESETS[useStudioStore.getState().offlineRenderPresetId];
     // The save dialog must open before the first await, while the click's user activation lasts
-    const picking = directToDisk ? pickOfflineRenderFile() : null;
+    const picking = directToDisk ? pickOfflineRenderFile(renderPreset) : null;
     let destination: OfflineRenderDestination = { kind: 'memory' };
     let note: string | null = null;
     if (picking) {
@@ -212,6 +305,7 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
     setResult(null);
     setProgress(null);
     setActiveOutput({
+      presetId: renderPreset.id,
       mode: destination.kind,
       filename: destination.kind === 'disk' ? destination.handle.name : null,
       note,
@@ -251,6 +345,7 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
           postProcess: state.postProcess,
           dspConfig: state.dspConfig,
         },
+        renderPreset,
         destination,
         setProgress,
         controller.signal
@@ -260,9 +355,9 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
       const { output } = rendered;
       setResult(rendered);
       setStatus('done');
-      const summary = `${rendered.totalFrames} frames @ 60 fps in ${formatClock(
-        rendered.wallSeconds * 1000
-      )}`;
+      const summary = `${renderPreset.aspectLabel} ${renderPreset.width}×${renderPreset.height}, ${
+        rendered.totalFrames
+      } frames @ 60 fps in ${formatClock(rendered.wallSeconds * 1000)}`;
       if (output.kind === 'memory') {
         const url = URL.createObjectURL(output.blob);
         setDownloadUrl(url);
@@ -298,6 +393,13 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
     const realtimeFactor = p && p.renderFps > 0 ? p.renderFps / OFFLINE_RENDER_FPS : 0;
     return (
       <div className="space-y-5" aria-live="polite">
+        {/* Shown locked, so the format being rendered stays visible */}
+        <PresetSelector
+          value={activeOutput?.presetId ?? presetId}
+          onChange={setPresetId}
+          disabled
+        />
+
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 text-sm font-medium text-[#E4E4E7] min-w-0">
             <Loader2 className="w-4 h-4 text-cyan-400 animate-spin shrink-0" />
@@ -390,17 +492,27 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
         Steps through the decoded stem one frame at a time and encodes every frame with WebCodecs, so exports never drop frames, even on heavy raymarched scenes. Audio reactivity is computed from the file itself, so the same patch always renders the same video.
       </p>
 
+      <div className="space-y-2">
+        <PresetSelector value={presetId} onChange={setPresetId} disabled={false} />
+        <FrameGuideToggle
+          checked={showFrameGuide}
+          onChange={setShowFrameGuide}
+          disabled={false}
+          aspectLabel={preset.aspectLabel}
+        />
+      </div>
+
       <dl className="grid grid-cols-3 gap-3 text-xs">
         <div className="px-3 py-2 bg-[#09090B] border border-white/8 rounded-lg">
           <dt className="text-[#8A8A93]">Video</dt>
           <dd className="mt-0.5 font-mono tabular-nums text-[#F4F4F6]">
-            {OFFLINE_RENDER_WIDTH}×{OFFLINE_RENDER_HEIGHT} · 60.00 fps
+            {preset.width}×{preset.height} · 60.00 fps
           </dd>
         </div>
         <div className="px-3 py-2 bg-[#09090B] border border-white/8 rounded-lg">
           <dt className="text-[#8A8A93]">Codec</dt>
           <dd className="mt-0.5 font-mono tabular-nums text-[#F4F4F6]">
-            H.264 · {OFFLINE_VIDEO_BITRATE / 1_000_000} Mbps
+            H.264 · {preset.videoBitrate / 1_000_000} Mbps
           </dd>
         </div>
         <div className="px-3 py-2 bg-[#09090B] border border-white/8 rounded-lg">
@@ -470,6 +582,7 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
                 {formatBytes(result.output.bytes)}).{' '}
               </>
             )}
+            {result.preset.aspectLabel} {result.preset.width}×{result.preset.height},{' '}
             {result.totalFrames.toLocaleString()} frames ({formatClock(result.durationSeconds * 1000)}) rendered in{' '}
             {formatClock(result.wallSeconds * 1000)} · {result.videoCodec}{' '}
             {result.acceleration === 'prefer-hardware' ? 'hardware' : 'software'} + {result.audioCodec}

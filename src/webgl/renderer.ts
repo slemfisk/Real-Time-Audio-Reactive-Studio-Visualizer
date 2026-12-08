@@ -25,6 +25,12 @@ interface CompiledSceneProgram {
   uniformLocations: Map<string, WebGLUniformLocation | null>;
 }
 
+/** Exact backbuffer size, in device pixels, of an offline render (DPR is always 1). */
+export interface OfflineRenderSize {
+  width: number;
+  height: number;
+}
+
 interface OfflineSessionState {
   width: number;
   height: number;
@@ -32,6 +38,10 @@ interface OfflineSessionState {
   savedDevicePixelRatio: number;
   savedLockFixedResolution: boolean;
 }
+
+// Live preview frame guide: bars match the studio background, the hairline is just visible on it
+const GUIDE_BAR_RGB = [0.035, 0.035, 0.043] as const;
+const GUIDE_LINE_RGB = [0.2, 0.21, 0.24] as const;
 
 export class StudioWebGLRenderer {
   private canvas: HTMLCanvasElement;
@@ -66,6 +76,15 @@ export class StudioWebGLRenderer {
   private cachedCssHeight: number = 0;
   private lastDevicePixelRatio: number = 1.0;
   private resizeDirty: boolean = true;
+
+  /** Width / height of the export frame previewed in the live canvas; 0 when the guide is off. */
+  private previewFrameAspect: number = 0;
+  // The live scene's viewport inside the canvas, in GL device pixels (origin bottom-left).
+  // Equals the whole canvas unless the frame guide letterboxes or pillarboxes it.
+  private frameX: number = 0;
+  private frameY: number = 0;
+  private frameW: number = 0;
+  private frameH: number = 0;
 
   private readonly fpsSamples: Float32Array = new Float32Array(60);
   private fpsCursor: number = 0;
@@ -137,7 +156,8 @@ export class StudioWebGLRenderer {
       this.measureCanvasCssBox();
       const targetW = Math.max(64, Math.floor(this.cachedCssWidth * this.currentScale));
       const targetH = Math.max(64, Math.floor(this.cachedCssHeight * this.currentScale));
-      this.ensureFramebuffers(targetW, targetH);
+      this.layoutPreviewFrame(targetW, targetH);
+      this.ensureFramebuffers(this.frameW, this.frameH);
     };
 
     this.canvas.addEventListener('webglcontextlost', this.contextLostHandler, false);
@@ -181,6 +201,39 @@ export class StudioWebGLRenderer {
       this.currentScale = Math.min(window.devicePixelRatio || 1, 2.0);
     }
     this.resizeDirty = true;
+  }
+
+  /**
+   * Frame guide for the live preview. With an aspect (width / height, e.g. 9 / 16), the scene is
+   * rendered at that aspect in the largest centred rectangle that fits the canvas, and the rest
+   * is drawn as dark letterbox / pillarbox bars. Because the shaders scale to the frame's short
+   * side, only rendering at the target aspect shows the export's real framing; darkening the
+   * edges of a full-canvas render would not. Pass 0 to turn the guide off. Cheap to call every
+   * frame: only a changed value does anything.
+   */
+  public setPreviewFrameAspect(aspect: number): void {
+    const next = Number.isFinite(aspect) && aspect > 0 ? aspect : 0;
+    if (next === this.previewFrameAspect) return;
+    this.previewFrameAspect = next;
+    this.resizeDirty = true;
+  }
+
+  /** Places the live scene viewport inside a canvasW x canvasH backbuffer. */
+  private layoutPreviewFrame(canvasW: number, canvasH: number): void {
+    const aspect = this.previewFrameAspect;
+    let w = canvasW;
+    let h = canvasH;
+    if (aspect > 0) {
+      if (canvasW > canvasH * aspect) {
+        w = Math.min(canvasW, Math.max(64, Math.round(canvasH * aspect)));
+      } else {
+        h = Math.min(canvasH, Math.max(64, Math.round(canvasW / aspect)));
+      }
+    }
+    this.frameW = w;
+    this.frameH = h;
+    this.frameX = (canvasW - w) >> 1;
+    this.frameY = (canvasH - h) >> 1;
   }
 
   public requestThumbnailCapture(): Promise<string> {
@@ -614,18 +667,23 @@ export class StudioWebGLRenderer {
       this.measureCanvasCssBox();
     }
 
-    const renderW = Math.max(64, Math.floor(this.cachedCssWidth * this.currentScale));
-    const renderH = Math.max(64, Math.floor(this.cachedCssHeight * this.currentScale));
+    const canvasW = Math.max(64, Math.floor(this.cachedCssWidth * this.currentScale));
+    const canvasH = Math.max(64, Math.floor(this.cachedCssHeight * this.currentScale));
 
-    if (this.canvas.width !== renderW || this.canvas.height !== renderH) {
-      this.canvas.width = renderW;
-      this.canvas.height = renderH;
+    if (this.canvas.width !== canvasW || this.canvas.height !== canvasH) {
+      this.canvas.width = canvasW;
+      this.canvas.height = canvasH;
       this.resizeDirty = true;
     }
 
+    // The scene, its feedback FBOs and its uResolution all use the frame size, so with the guide
+    // on the preview composes exactly like an export at the guide's aspect
+    this.layoutPreviewFrame(canvasW, canvasH);
     const rendered = this.executePipeline(
-      renderW,
-      renderH,
+      this.frameW,
+      this.frameH,
+      this.frameX,
+      this.frameY,
       scene,
       telemetry,
       audioFloatTex,
@@ -635,19 +693,78 @@ export class StudioWebGLRenderer {
       postProcess
     );
     if (rendered) {
+      this.drawFrameGuide(canvasW, canvasH);
       this.serviceThumbnailRequest();
     }
   }
 
   /**
-   * Starts a fixed-size offline render: freezes dynamic resolution, resizes the canvas
-   * backbuffer to width x height at DPR 1, and rebuilds the ping-pong FBOs and the
-   * Dual-Kawase bloom mip chain at that size. Live renderFrame() calls are ignored until
-   * endOfflineSession(). Returns false when the GPU resources could not be created.
+   * Fills the canvas outside the live scene's frame with dark bars and outlines the frame with a
+   * 1 CSS px hairline drawn on the bars, so no pixel of the framed image is covered. Scissored
+   * clears only: no extra program, texture or allocation.
    */
-  public beginOfflineSession(width: number, height: number): boolean {
+  private drawFrameGuide(canvasW: number, canvasH: number): void {
+    const gl = this.gl;
+    if (!gl) return;
+    const x0 = this.frameX;
+    const y0 = this.frameY;
+    const x1 = x0 + this.frameW;
+    const y1 = y0 + this.frameH;
+    if (x0 <= 0 && y0 <= 0 && x1 >= canvasW && y1 >= canvasH) return;
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.clearColor(GUIDE_BAR_RGB[0], GUIDE_BAR_RGB[1], GUIDE_BAR_RGB[2], 1.0);
+    // Pillarbox: left and right bars. Letterbox: bottom and top bars (GL origin is bottom-left).
+    if (x0 > 0) this.clearRect(0, 0, x0, canvasH);
+    if (x1 < canvasW) this.clearRect(x1, 0, canvasW - x1, canvasH);
+    if (y0 > 0) this.clearRect(x0, 0, this.frameW, y0);
+    if (y1 < canvasH) this.clearRect(x0, y1, this.frameW, canvasH - y1);
+
+    const t = Math.max(1, Math.round(this.currentScale));
+    gl.clearColor(GUIDE_LINE_RGB[0], GUIDE_LINE_RGB[1], GUIDE_LINE_RGB[2], 1.0);
+    if (x0 >= t) this.clearRect(x0 - t, y0, t, this.frameH);
+    if (canvasW - x1 >= t) this.clearRect(x1, y0, t, this.frameH);
+    if (y0 >= t) this.clearRect(x0, y0 - t, this.frameW, t);
+    if (canvasH - y1 >= t) this.clearRect(x0, y1, this.frameW, t);
+
+    gl.disable(gl.SCISSOR_TEST);
+    gl.clearColor(0.035, 0.035, 0.045, 1.0);
+  }
+
+  private clearRect(x: number, y: number, w: number, h: number): void {
+    const gl = this.gl;
+    if (!gl || w <= 0 || h <= 0) return;
+    gl.scissor(x, y, w, h);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+  }
+
+  /**
+   * Starts a fixed-size offline render: freezes dynamic resolution, resizes the canvas
+   * backbuffer to exactly width x height at DPR 1 (any aspect: 16:9, 9:16, 1:1...), and rebuilds
+   * the ping-pong FBOs and the Dual-Kawase bloom mip chain at that size. The live frame guide
+   * does not apply: the whole backbuffer is the frame. Live renderFrame() calls are ignored until
+   * endOfflineSession(), which restores the live size and DPR. Returns false when the GPU
+   * resources could not be created.
+   */
+  public beginOfflineSession({ width, height }: OfflineRenderSize): boolean {
     const gl = this.gl;
     if (!gl || this.isContextCurrentlyLost || gl.isContextLost() || this.offlineSession) {
+      return false;
+    }
+    // The FBO textures and the backbuffer must hold the exact size, or the export would not match
+    const maxSize = Math.min(
+      gl.getParameter(gl.MAX_TEXTURE_SIZE) as number,
+      gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) as number
+    );
+    if (
+      !Number.isInteger(width) ||
+      !Number.isInteger(height) ||
+      width < 64 ||
+      height < 64 ||
+      width > maxSize ||
+      height > maxSize
+    ) {
       return false;
     }
 
@@ -721,6 +838,8 @@ export class StudioWebGLRenderer {
     return this.executePipeline(
       session.width,
       session.height,
+      0,
+      0,
       scene,
       telemetry,
       audioFloatTex,
@@ -757,7 +876,8 @@ export class StudioWebGLRenderer {
     const h = Math.max(64, Math.floor(this.cachedCssHeight * this.currentScale));
     this.canvas.width = w;
     this.canvas.height = h;
-    this.ensureFramebuffers(w, h);
+    this.layoutPreviewFrame(w, h);
+    this.ensureFramebuffers(this.frameW, this.frameH);
   }
 
   public isOfflineSessionActive(): boolean {
@@ -786,11 +906,14 @@ export class StudioWebGLRenderer {
   /**
    * Shared multi-pass pipeline (scene -> ping-pong FBO -> Dual-Kawase bloom -> ACES composite)
    * used by both the live loop and the offline renderer, so exports match the preview.
-   * Strictly zero per-frame heap allocations.
+   * Strictly zero per-frame heap allocations. The scene renders at renderW x renderH and is
+   * composited into the backbuffer at (outX, outY), bottom-left origin.
    */
   private executePipeline(
     renderW: number,
     renderH: number,
+    outX: number,
+    outY: number,
     scene: ShaderSceneModule,
     telemetry: LiveTelemetryState,
     audioFloatTex: Float32Array,
@@ -984,7 +1107,7 @@ export class StudioWebGLRenderer {
 
     // Pass 4: Studio Composite, Chromatic Aberration, ACES Filmic & Anti-Banding Grain Dither
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, 0, renderW, renderH);
+    gl.viewport(outX, outY, renderW, renderH);
     gl.useProgram(this.compositeProgram.program);
 
     gl.activeTexture(gl.TEXTURE0);
@@ -1040,7 +1163,19 @@ export class StudioWebGLRenderer {
           this.thumbCtx = this.thumbCanvas.getContext('2d');
         }
         if (this.thumbCanvas && this.thumbCtx) {
-          this.thumbCtx.drawImage(this.canvas, 0, 0, 480, 270);
+          if (this.previewFrameAspect > 0) {
+            // Thumbnail the framed scene, not the guide bars: centre-crop the frame to 16:9.
+            // drawImage measures from the top-left; the GL frame offset is from the bottom-left.
+            let sw = this.frameW;
+            let sh = this.frameH;
+            if (sw * 270 > sh * 480) sw = (sh * 480) / 270;
+            else sh = (sw * 270) / 480;
+            const sx = this.frameX + (this.frameW - sw) / 2;
+            const sy = this.canvas.height - this.frameY - this.frameH + (this.frameH - sh) / 2;
+            this.thumbCtx.drawImage(this.canvas, sx, sy, sw, sh, 0, 0, 480, 270);
+          } else {
+            this.thumbCtx.drawImage(this.canvas, 0, 0, 480, 270);
+          }
           resolve(this.thumbCanvas.toDataURL('image/jpeg', 0.82));
         } else {
           resolve('');

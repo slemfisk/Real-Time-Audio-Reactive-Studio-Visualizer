@@ -8,6 +8,7 @@ import { AlertTriangle, CheckCircle2, Eye, Info, Volume2, VolumeX, X } from 'luc
 import { studioAudioEngine } from './audio/audioEngine';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import type { OfflineRenderBridge } from './components/OfflineRenderPanel';
+import { OFFLINE_RENDER_PRESETS } from './export/offlineVideoRenderer';
 import { PresetDrawer } from './components/PresetDrawer';
 import { RightStudioDrawer } from './components/RightStudioDrawer';
 import { StudioModals } from './components/StudioModals';
@@ -153,6 +154,15 @@ function StudioWorkspace() {
       );
 
       const scene = SHADER_SCENE_BY_ID[state.shaderId] || SHADER_SCENES[0];
+
+      // Frame guide: preview the offline export's framing. Off during real-time capture, which
+      // records the canvas as it is and must not record the guide bars.
+      const framePreset = OFFLINE_RENDER_PRESETS[state.offlineRenderPresetId];
+      renderer.setPreviewFrameAspect(
+        state.showFrameGuide && !exportLockRef.current && framePreset
+          ? framePreset.width / framePreset.height
+          : 0
+      );
 
       renderer.renderFrame(
         scene,

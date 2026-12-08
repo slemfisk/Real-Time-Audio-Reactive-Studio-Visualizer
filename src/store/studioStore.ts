@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import type { OfflineRenderPresetId } from '../export/offlineVideoRenderer';
 import type {
   DspConfig,
   ModulationRoute,
@@ -252,6 +253,10 @@ interface StudioStoreState {
   uploadedTrackName: string | null;
   /** True while an offline render owns the canvas; locks shortcuts and modal dismissal. */
   offlineRenderActive: boolean;
+  /** Export format of the offline renderer (aspect, size, bitrate). */
+  offlineRenderPresetId: OfflineRenderPresetId;
+  /** Previews the selected preset's framing on the live canvas, with dark bars around it. */
+  showFrameGuide: boolean;
   toasts: StudioToast[];
 
   // Actions
@@ -273,6 +278,8 @@ interface StudioStoreState {
   setActiveModal: (modal: 'none' | 'audio' | 'save' | 'export') => void;
   setUploadedTrackName: (name: string | null) => void;
   setOfflineRenderActive: (active: boolean) => void;
+  setOfflineRenderPresetId: (id: OfflineRenderPresetId) => void;
+  setShowFrameGuide: (show: boolean) => void;
   setActivePresetMeta: (name: string, slug: string | null) => void;
   pushToast: (kind: StudioToastKind, message: string) => void;
   dismissToast: (id: string) => void;
@@ -289,6 +296,8 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   activeModal: 'none',
   uploadedTrackName: null,
   offlineRenderActive: false,
+  offlineRenderPresetId: '16x9',
+  showFrameGuide: false,
   toasts: [],
 
   setShaderScene: (shaderId) => {
@@ -385,6 +394,11 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   setActiveModal: (modal) => set({ activeModal: modal }),
   setUploadedTrackName: (name) => set({ uploadedTrackName: name }),
   setOfflineRenderActive: (active) => set({ offlineRenderActive: active }),
+  // The preset is part of what a render reads, so it cannot change while one runs
+  setOfflineRenderPresetId: (id) => {
+    if (!get().offlineRenderActive) set({ offlineRenderPresetId: id });
+  },
+  setShowFrameGuide: (show) => set({ showFrameGuide: show }),
   setActivePresetMeta: (name, slug) => {
     set({ activePresetName: name, activePresetSlug: slug });
     persistWorkspace(get());

@@ -597,7 +597,7 @@ export const StudioModals: React.FC<StudioModalsProps> = ({
                 {(
                   [
                     ['realtime', 'Real-time Capture'],
-                    ['offline', 'Offline 1080p60 Render'],
+                    ['offline', 'Offline 60 fps Render'],
                   ] as Array<[ExportMode, string]>
                 ).map(([mode, label]) => (
                   <button
