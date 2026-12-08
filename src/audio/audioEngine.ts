@@ -110,6 +110,8 @@ export class StudioAudioEngine {
   private analysisBus: GainNode | null = null;
   private playbackMonitorGain: GainNode | null = null;
   private liveZeroSink: GainNode | null = null;
+  /** False while Live Input is active: the monitor bus is then disconnected from the speakers. */
+  private monitorConnectedToSpeakers: boolean = false;
 
   private splitter: ChannelSplitterNode | null = null;
   private analyserMono: AnalyserNode | null = null;
@@ -254,6 +256,7 @@ export class StudioAudioEngine {
       this.playbackMonitorGain = this.ctx.createGain();
       this.playbackMonitorGain.gain.value = 0.85;
       this.playbackMonitorGain.connect(this.ctx.destination);
+      this.monitorConnectedToSpeakers = true;
 
       // Zero-gain sink ensures Web Audio graph pulls AudioWorklet nodes even when speaker output is silent
       this.liveZeroSink = this.ctx.createGain();
@@ -415,11 +418,8 @@ export class StudioAudioEngine {
     this.teardownCurrentSource();
     this.sourceType = 'live';
 
-    // Immediately zero speaker playback bus so zero transient bleed is possible
-    if (this.playbackMonitorGain) {
-      this.playbackMonitorGain.gain.cancelScheduledValues(this.ctx.currentTime);
-      this.playbackMonitorGain.gain.setValueAtTime(0.0, this.ctx.currentTime);
-    }
+    // Immediately zero the speaker playback bus and cut it from the speakers
+    this.muteMonitorForLiveInput();
     if (this.liveZeroSink) {
       this.liveZeroSink.gain.cancelScheduledValues(this.ctx.currentTime);
       this.liveZeroSink.gain.setValueAtTime(0.0, this.ctx.currentTime);
@@ -463,7 +463,7 @@ export class StudioAudioEngine {
 
     this.teardownCurrentSource();
     this.sourceType = 'file';
-    this.playbackMonitorGain.gain.setValueAtTime(0.85, this.ctx.currentTime);
+    this.restoreMonitorForPlayback();
 
     if (this.uploadedBlobUrl) {
       URL.revokeObjectURL(this.uploadedBlobUrl);
@@ -606,7 +606,7 @@ export class StudioAudioEngine {
     this.teardownCurrentSource();
     this.sourceType = 'synth';
     this.testMode = mode;
-    this.playbackMonitorGain.gain.setValueAtTime(0.85, this.ctx.currentTime);
+    this.restoreMonitorForPlayback();
     this.startTestSynth(mode);
     this.notifyState();
   }
@@ -899,6 +899,37 @@ export class StudioAudioEngine {
     if (this.synthOutputGain) {
       this.synthOutputGain.disconnect();
       this.synthOutputGain = null;
+    }
+  }
+
+  /**
+   * Live Input feedback protection, enforced two ways: the gain is set to 0 at once (the
+   * `value` setter, not only an automation event: Chrome skips an input-less GainNode, so a
+   * scheduled 0 is not processed and `gain.value` kept reporting 0.85), and the bus is
+   * disconnected from the speakers, so no path to them exists while live input runs.
+   */
+  private muteMonitorForLiveInput(): void {
+    const ctx = this.ctx;
+    const monitor = this.playbackMonitorGain;
+    if (!ctx || !monitor) return;
+    monitor.gain.cancelScheduledValues(ctx.currentTime);
+    monitor.gain.value = 0;
+    if (this.monitorConnectedToSpeakers) {
+      monitor.disconnect(ctx.destination);
+      this.monitorConnectedToSpeakers = false;
+    }
+  }
+
+  /** Stem or test synth: reconnects the monitor bus to the speakers at the playback level. */
+  private restoreMonitorForPlayback(): void {
+    const ctx = this.ctx;
+    const monitor = this.playbackMonitorGain;
+    if (!ctx || !monitor) return;
+    monitor.gain.cancelScheduledValues(ctx.currentTime);
+    monitor.gain.value = 0.85;
+    if (!this.monitorConnectedToSpeakers) {
+      monitor.connect(ctx.destination);
+      this.monitorConnectedToSpeakers = true;
     }
   }
 
