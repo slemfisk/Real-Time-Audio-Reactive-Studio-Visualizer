@@ -57,6 +57,8 @@ export class StudioWebGLRenderer {
   private supportsHalfFloatColorBuffer: boolean = false;
 
   private scenePrograms: Map<string, CompiledSceneProgram> = new Map();
+  /** Sources that failed to build, so a broken scene is not recompiled (and logged) every frame. */
+  private failedSceneSources: Map<string, string> = new Map();
   private bloomDownProgram: CompiledSceneProgram | null = null;
   private bloomUpProgram: CompiledSceneProgram | null = null;
   private compositeProgram: CompiledSceneProgram | null = null;
@@ -137,6 +139,7 @@ export class StudioWebGLRenderer {
       this.isContextCurrentlyLost = true;
       // Clear all invalidated WebGL object handles so restored context cleanly reallocates them
       this.scenePrograms.clear();
+      this.failedSceneSources.clear();
       this.bloomDownProgram = null;
       this.bloomUpProgram = null;
       this.compositeProgram = null;
@@ -317,6 +320,7 @@ export class StudioWebGLRenderer {
     gl.bindTexture(gl.TEXTURE_2D, null);
 
     this.scenePrograms.clear();
+    this.failedSceneSources.clear();
     this.bloomDownProgram = this.compileProgram(
       FULLSCREEN_VERTEX_SHADER,
       BLOOM_DOWNSAMPLE_FRAGMENT,
@@ -362,7 +366,9 @@ export class StudioWebGLRenderer {
   private ensureSceneCompiled(scene: ShaderSceneModule): CompiledSceneProgram | null {
     const cached = this.scenePrograms.get(scene.id);
     if (cached) return cached;
-    if (!this.gl || this.gl.isContextLost()) return null;
+    const gl = this.gl;
+    if (!gl || gl.isContextLost()) return null;
+    if (this.failedSceneSources.get(scene.id) === scene.fragmentSource) return null;
 
     const uniformKeys = ['uAudioTex', 'uPrevFrame', ...scene.parameters.map((p) => p.key)];
     const compiled = this.compileProgram(
@@ -373,8 +379,20 @@ export class StudioWebGLRenderer {
     );
     if (compiled) {
       this.scenePrograms.set(scene.id, compiled);
+      this.failedSceneSources.delete(scene.id);
+    } else if (!gl.isContextLost()) {
+      // The error is already logged once, and the same source would fail the same way again.
+      // An edited source (hot reload) or a restored context gets a fresh attempt.
+      this.failedSceneSources.set(scene.id, scene.fragmentSource);
     }
     return compiled;
+  }
+
+  /** Compile-time only (never per frame): logs a non-empty info log from a successful build. */
+  private warnOnInfoLog(stage: string, log: string | null): void {
+    if (log && log.trim().length > 0) {
+      console.warn(`${stage} warnings:`, log.trim());
+    }
   }
 
   private compileProgram(
@@ -411,6 +429,9 @@ export class StudioWebGLRenderer {
       gl.deleteShader(fs);
       return null;
     }
+    // A shader can compile with warnings; surface them instead of discarding the log
+    this.warnOnInfoLog('Vertex shader', gl.getShaderInfoLog(vs));
+    this.warnOnInfoLog('Fragment shader', gl.getShaderInfoLog(fs));
 
     const program = gl.createProgram();
     if (!program) {
@@ -430,6 +451,7 @@ export class StudioWebGLRenderer {
       gl.deleteProgram(program);
       return null;
     }
+    this.warnOnInfoLog('Shader program link', gl.getProgramInfoLog(program));
 
     if (bindAudioUbo) {
       const blockIdx = gl.getUniformBlockIndex(program, 'StudioAudioUBO');

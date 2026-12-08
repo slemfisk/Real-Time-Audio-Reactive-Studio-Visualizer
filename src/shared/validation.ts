@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { SHADER_SCENE_IDS } from './sceneRegistry';
 
 export const DspConfigSchema = z.object({
   fftSize: z.union([z.literal(1024), z.literal(2048), z.literal(4096)]),
@@ -50,7 +51,8 @@ export const UniformValueSchema = z.union([
 export const CreatePresetPayloadSchema = z.object({
   name: z.string().trim().min(2).max(64),
   description: z.string().trim().max(240).optional().default(''),
-  shaderId: z.string().min(1).max(64),
+  // Only scenes the renderer can compile can be saved, forked or shared via /p/:slug
+  shaderId: z.enum(SHADER_SCENE_IDS),
   version: z.string().default('1.0'),
   dspConfig: DspConfigSchema,
   uniforms: z.record(z.string(), UniformValueSchema),

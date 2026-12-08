@@ -1,4 +1,8 @@
+import { SHADER_SCENE_IDS, type ShaderSceneId } from '../shared/sceneRegistry';
 import type { ShaderSceneModule } from '../types/studio';
+import { HARMONIC_FERROFLUID_SCENE } from './scenes/harmonicFerrofluid';
+import { MONOLITH_GRID_SCENE } from './scenes/monolithGrid';
+import { PHOSPHOR_VECTORFIELD_SCENE } from './scenes/phosphorVectorfield';
 import { COMMON_UBO_HEADER } from './shaderCommon';
 
 export const FULLSCREEN_VERTEX_SHADER = `#version 300 es
@@ -16,7 +20,7 @@ void main() {
 }
 `;
 
-export const SHADER_SCENES: ShaderSceneModule[] = [
+const SCENE_MODULES: readonly ShaderSceneModule[] = [
   {
     id: 'fluid_spectrum_v2',
     name: 'Obsidian Sub-Wave',
@@ -356,10 +360,40 @@ void main() {
 }
 `,
   },
+  MONOLITH_GRID_SCENE,
+  HARMONIC_FERROFLUID_SCENE,
+  PHOSPHOR_VECTORFIELD_SCENE,
 ];
 
-export const SHADER_SCENE_BY_ID: Record<string, ShaderSceneModule> = Object.fromEntries(
-  SHADER_SCENES.map((scene) => [scene.id, scene])
+/**
+ * Indexes the scene modules by registry ID and fails loudly at startup if the registry and the
+ * modules disagree. A registered ID without a module used to render Obsidian Sub-Wave instead;
+ * now that is a startup error, and every lookup below is total.
+ */
+function indexSceneModules(
+  modules: readonly ShaderSceneModule[]
+): Readonly<Record<ShaderSceneId, ShaderSceneModule>> {
+  const byId: Partial<Record<ShaderSceneId, ShaderSceneModule>> = {};
+  for (const scene of modules) {
+    if (byId[scene.id]) {
+      throw new Error(`Shader scene "${scene.id}" is defined more than once.`);
+    }
+    byId[scene.id] = scene;
+  }
+  const missing = SHADER_SCENE_IDS.filter((id) => !byId[id]);
+  if (missing.length > 0) {
+    throw new Error(
+      `Shader scenes registered in src/shared/sceneRegistry.ts have no shader module: ${missing.join(', ')}.`
+    );
+  }
+  return Object.freeze(byId as Record<ShaderSceneId, ShaderSceneModule>);
+}
+
+export const SHADER_SCENE_BY_ID = indexSceneModules(SCENE_MODULES);
+
+/** Every scene, in registry order (the order of the scene selector and of precompilation). */
+export const SHADER_SCENES: readonly ShaderSceneModule[] = SHADER_SCENE_IDS.map(
+  (id) => SHADER_SCENE_BY_ID[id]
 );
 
 export const BLOOM_DOWNSAMPLE_FRAGMENT = `#version 300 es

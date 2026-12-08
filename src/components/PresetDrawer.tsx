@@ -68,7 +68,7 @@ export const PresetDrawer: React.FC<PresetDrawerProps> = ({ onForkPreset }) => {
 
   const handleSelectPreset = async (preset: StudioPreset) => {
     if (preset.isFactory || !preset.slug) {
-      loadPreset(preset);
+      if (!loadPreset(preset)) return;
       studioAudioEngine.applyFftSize(preset.dspConfig.fftSize);
       studioAudioEngine.setInputGainDb(preset.dspConfig.inputGainDb);
       if (window.location.pathname.startsWith('/p/')) {
@@ -87,7 +87,7 @@ export const PresetDrawer: React.FC<PresetDrawerProps> = ({ onForkPreset }) => {
       if (!res.ok || !data?.preset) {
         throw new Error(data.error || `Failed to load cloud patch "${preset.slug}" from database`);
       }
-      loadPreset(data.preset);
+      if (!loadPreset(data.preset)) return;
       studioAudioEngine.applyFftSize(data.preset.dspConfig.fftSize);
       studioAudioEngine.setInputGainDb(data.preset.dspConfig.inputGainDb);
       window.history.replaceState(null, '', `/p/${data.preset.slug}`);
@@ -185,7 +185,7 @@ export const PresetDrawer: React.FC<PresetDrawerProps> = ({ onForkPreset }) => {
                 : 'text-[#8A8A93] hover:text-white'
             }`}
           >
-            Studio (4)
+            Studio ({FACTORY_PRESETS.length})
           </button>
           <button
             type="button"
@@ -368,7 +368,7 @@ export const PresetDrawer: React.FC<PresetDrawerProps> = ({ onForkPreset }) => {
 
       {/* Footer: Keyboard Recall Hint & Account Info */}
       <div className="px-4 py-2.5 border-t border-white/8 flex items-center justify-between text-[11px] text-[#8A8A93]">
-        <span>Keys 1–4 quick recall</span>
+        <span>Keys 1–{FACTORY_PRESETS.length} quick recall</span>
         {user && (
           <button
             type="button"

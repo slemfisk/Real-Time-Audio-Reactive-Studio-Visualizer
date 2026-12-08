@@ -31,7 +31,7 @@ import {
 import { useStudioStore } from '../store/studioStore';
 import type { AudioSourceType } from '../types/studio';
 import type { StudioWebGLRenderer } from '../webgl/renderer';
-import { SHADER_SCENES, SHADER_SCENE_BY_ID } from '../webgl/shaders';
+import { SHADER_SCENE_BY_ID } from '../webgl/shaders';
 
 /** What the offline renderer needs from the workspace that owns the canvas and live loop. */
 export interface OfflineRenderBridge {
@@ -339,7 +339,7 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
         },
         audioBuffer,
         {
-          scene: SHADER_SCENE_BY_ID[state.shaderId] || SHADER_SCENES[0],
+          scene: SHADER_SCENE_BY_ID[state.shaderId],
           uniforms: state.uniforms,
           modulations: state.modulations,
           postProcess: state.postProcess,

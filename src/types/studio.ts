@@ -1,3 +1,5 @@
+import type { ShaderSceneId } from '../shared/sceneRegistry';
+
 export type AudioSourceType = 'synth' | 'file' | 'live';
 
 export type TestSignalMode =
@@ -63,7 +65,7 @@ export interface ShaderParameterDef {
 }
 
 export interface ShaderSceneModule {
-  id: string;
+  id: ShaderSceneId;
   name: string;
   category: string;
   description: string;
@@ -79,7 +81,8 @@ export interface StudioPreset {
   description?: string;
   authorName?: string;
   userUid?: string;
-  shaderId: string;
+  /** Checked at runtime wherever a preset arrives from storage or the network (see loadPreset). */
+  shaderId: ShaderSceneId;
   dspConfig: DspConfig;
   uniforms: Record<string, number | number[]>;
   modulations: ModulationRoute[];
