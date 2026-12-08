@@ -79,6 +79,9 @@ export class StudioWebGLRenderer {
   private lastDevicePixelRatio: number = 1.0;
   private resizeDirty: boolean = true;
 
+  /** Scene drawn by the last live frame; a change clears the feedback history. */
+  private lastLiveSceneId: string | null = null;
+
   /** Width / height of the export frame previewed in the live canvas; 0 when the guide is off. */
   private previewFrameAspect: number = 0;
   // The live scene's viewport inside the canvas, in GL device pixels (origin bottom-left).
@@ -701,6 +704,15 @@ export class StudioWebGLRenderer {
     // The scene, its feedback FBOs and its uResolution all use the frame size, so with the guide
     // on the preview composes exactly like an export at the guide's aspect
     this.layoutPreviewFrame(canvasW, canvasH);
+
+    // A new scene must not read the previous scene's frames through uPrevFrame: with high
+    // feedback (Phosphor 0.8) the old scene stayed visible under the new one for ~0.5 s
+    if (scene.id !== this.lastLiveSceneId) {
+      this.lastLiveSceneId = scene.id;
+      this.clearFboTarget(this.fboPing);
+      this.clearFboTarget(this.fboPong);
+      this.pingIndex = 0;
+    }
     const rendered = this.executePipeline(
       this.frameW,
       this.frameH,
