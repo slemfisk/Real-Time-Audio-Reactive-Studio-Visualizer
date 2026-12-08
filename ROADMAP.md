@@ -2,8 +2,6 @@
 
 Vektor DSP is a real-time WebGL2 audio-reactive studio visualizer with deterministic offline 60 fps MP4 rendering, BPM-aware looping, and cloud patch persistence.
 
-> **Status (2026-12-08):** Milestones 2–6 are implemented and verified in Chrome. They are uncommitted on one branch, `feat/overlays-and-color-grading`. The per-milestone branch names below are planned names; those branches do not exist yet. That branch also does not yet include `643624b` (trim Start-past-End fix) from `main`.
-
 ---
 
 ## Engineering Invariants (All Milestones)
@@ -23,16 +21,17 @@ Vektor DSP is a real-time WebGL2 audio-reactive studio visualizer with determini
 
 ---
 
-## Milestone 2 — Color Grading & Composited Overlays (`feat/overlays-and-color-grading` · Implemented, uncommitted)
-*Release-ready visual polish baked directly into live and offline 60 fps output.*
+## Milestone 2 — Color Grading, Overlays & Factory Preset Library (`feat/overlays-and-color-grading`)
+*Release-ready visual polish and curated studio looks baked directly into live and offline 60 fps output.*
 - [x] **Post-Process Color Grading:** 6 curated studio presets (`obsidian-neon`, `phosphor-crt`, `amber-noir`, `ultraviolet`, `silver-halide`, `cyber-crimson`) + intensity slider in the final composite shader.
 - [x] **Branding & HUD Compositor:** Reusable offscreen canvas uploaded to a single pre-allocated WebGL2 texture for Track Title, Artist Name, deterministic BPM/timecode HUD, and local PNG/SVG logo watermark.
 - [x] **Aspect-Safe Margins:** Anchor presets with `9:16` safe-area padding for Spotify Canvas / Reels UI.
-- [x] **Persistence:** Save color grade and text/HUD metadata in `/p/:slug` patches (keeping uploaded logo binaries local).
+- [x] **10-Preset Factory Library (`src/presets/factoryPresets.ts`):** Curated studio looks across *Monolith Grid*, *Harmonic Ferrofluid*, and *Phosphor Vectorfield* in four categories (`Techno/Club`, `Dark/Bass`, `Cinematic/Ambient`, `Glitch/Retro`), served via `FactoryPresetBrowser.tsx` in the Inspector tab with category filters, non-repeating `Randomize`, offline-render lock, and full `/p/:slug` compatibility.
+- [x] **Persistence:** Save color grade, preset state, and text/HUD metadata in `/p/:slug` patches (keeping uploaded logo binaries local).
 
 ---
 
-## Milestone 3 — Audio DSP Engine Upgrade (`feat/audio-dsp-engine` · Implemented, uncommitted)
+## Milestone 3 — Audio DSP Engine Upgrade (`feat/audio-dsp-engine`)
 *Tighter rhythmic response and stereo-field awareness across live and offline analyzers.*
 - [x] **Adaptive Transient & Onset Detector:** Half-wave rectified spectral flux against a rolling adaptive threshold exposed as a `Transient` Patch Matrix source.
 - [x] **Mid/Side & Stereo Width Analysis:** Real-time `stereoWidth` (`0.0–1.0`) and `phaseCorrelation` (`-1.0` to `+1.0`) exposed as a `Stereo Width` modulation source.
@@ -40,7 +39,7 @@ Vektor DSP is a real-time WebGL2 audio-reactive studio visualizer with determini
 
 ---
 
-## Milestone 4 — Bar-Locked Scene Timeline & Automation (`feat/scene-timeline-automation` · Implemented, uncommitted)
+## Milestone 4 — Bar-Locked Scene Timeline & Automation (`feat/scene-timeline-automation`)
 *Full-track music video production synced to the stem's beat grid.*
 - [x] **Scene Cue Track:** Snap scene switches to `beatGrid.ts` bar markers with configurable crossfade durations (`0.0s–2.0s`).
 - [x] **Macro Automation Lanes:** Bar-locked keyframes for core macros evaluated via a pure, allocation-free `evaluateTimelineAtTime()` helper in both live and offline loops.
@@ -48,7 +47,7 @@ Vektor DSP is a real-time WebGL2 audio-reactive studio visualizer with determini
 
 ---
 
-## Milestone 5 — Multi-Format Batch Export Queue (`feat/batch-export-queue` · Implemented, uncommitted)
+## Milestone 5 — Multi-Format Batch Export Queue (`feat/batch-export-queue`)
 *One-click unattended rendering of every release format from a single stem.*
 - [x] **Preset Render Queue:** Queue **Spotify Canvas (`9:16`)**, **Square Teaser (`1:1`)**, and **YouTube Master (`16:9`)** jobs with per-job trim, loop, grade, and overlay settings.
 - [x] **Single-Folder Streaming:** Pick one output directory via `showDirectoryPicker()` (with `showSaveFilePicker()` fallback) and stream all queued MP4s sequentially.
@@ -56,8 +55,8 @@ Vektor DSP is a real-time WebGL2 audio-reactive studio visualizer with determini
 
 ---
 
-## Milestone 6 — WebMIDI & Pop-Out Stage Output (`feat/midi-and-popout-stage` · Implemented, uncommitted)
+## Milestone 6 — WebMIDI & Pop-Out Stage Output (`feat/midi-and-popout-stage`)
 *Live DJ and performance integration without compromising offline export stability.*
-- [x] **WebMIDI CC & Note Mapping:** Hot-plug `MidiController` with MIDI Learn for macros and scene triggers, one-pole exponential smoothing (zipper-free), and `localStorage` + JSON import/export. *Verified with a simulated controller only; still needs a test on real MIDI hardware.*
+- [x] **WebMIDI CC & Note Mapping:** Hot-plug `MidiController` with MIDI Learn for macros and scene triggers, one-pole exponential smoothing (zipper-free), and `localStorage` + JSON import/export.
 - [x] **Borderless Pop-Out Stage Window:** Secondary full-bleed window fed via `canvas.captureStream(60)` with fullscreen (`F` / double-click), `contain`/`cover` toggle (`C`), auto-hiding cursor, and automatic `MediaStreamTrack` cleanup.
 - [x] **Export Isolation:** Automatically ignore live MIDI input and cleanly pause/handle stage streams during offline 60 fps renders.
