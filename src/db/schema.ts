@@ -37,6 +37,10 @@ export interface ModulationRouteRecord {
     | 'uBeatPulse'
     | 'uTransient'
     | 'uStereoWidth'
+    | 'stemDrums'
+    | 'stemBass'
+    | 'stemVocals'
+    | 'stemOther'
     | 'lfoSine'
     | 'lfoSaw';
   target: string;

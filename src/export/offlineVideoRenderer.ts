@@ -1,6 +1,7 @@
 import { ArrayBufferTarget, Muxer, StreamTarget } from 'mp4-muxer';
 import { studioAudioEngine } from '../audio/audioEngine';
 import { OfflineAudioAnalyzer } from '../audio/offlineAnalysis';
+import { liveStemBank } from '../audio/stemSidechain';
 import {
   compileTimeline,
   createTimelineFrame,
@@ -1192,6 +1193,8 @@ export async function renderOfflineVideo(
     strobeLimiter: patch.postProcess.strobeLimiter,
     originSample: Math.floor(startSec * audioBuffer.sampleRate),
     originSec: startSec,
+    // Silent sidechain stems: analysed only, never mixed into encodeAudio
+    stems: liveStemBank,
   };
   const analyzer = new OfflineAudioAnalyzer(analyzerOptions);
   const leadAnalyzer = seamlessLoop ? new OfflineAudioAnalyzer(analyzerOptions) : null;

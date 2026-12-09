@@ -23,6 +23,10 @@ export type ModulationSource =
   | 'uBeatPulse'
   | 'uTransient'
   | 'uStereoWidth'
+  | 'stemDrums'
+  | 'stemBass'
+  | 'stemVocals'
+  | 'stemOther'
   | 'lfoSine'
   | 'lfoSaw';
 
@@ -226,6 +230,11 @@ export interface LiveTelemetryState {
   uStereoWidth: number;
   /** Smoothed L/R phase correlation, -1 (anti-phase) .. +1 (mono). */
   uPhaseCorrelation: number;
+  /** Sidechain stems (energy + onset, 0..1); 0 when the slot is empty. See stemSidechain.ts. */
+  stemDrums: number;
+  stemBass: number;
+  stemVocals: number;
+  stemOther: number;
   lfoSine: number;
   lfoSaw: number;
   rmsDb: number;

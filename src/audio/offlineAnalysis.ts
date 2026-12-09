@@ -5,6 +5,7 @@ import {
   createTelemetryState,
 } from './reactivityCore';
 import { normalizeDspConfig } from '../shared/dspConfig';
+import { StemSidechainBank } from './stemSidechain';
 
 /**
  * The live AnalyserNode applies a Blackman window (coherent gain 0.42); the offline path uses a
@@ -125,6 +126,11 @@ export interface OfflineAnalyzerOptions {
    */
   originSample?: number;
   originSec?: number;
+  /**
+   * Sidechain stems to analyse alongside the Master (the live bank's slots, snapshotted). Each
+   * analyzer keeps its own follower state, so a loop lead-in pipeline does not share it.
+   */
+  stems?: StemSidechainBank | null;
 }
 
 /**
@@ -142,6 +148,7 @@ export class OfflineAudioAnalyzer {
   public readonly totalFrames: number;
 
   private readonly core: ReactivityCore = new ReactivityCore();
+  private readonly stems: StemSidechainBank = new StemSidechainBank();
   private readonly fft: RadixTwoFft;
   private readonly window: Float32Array;
   private readonly monoTime: Float32Array;
@@ -182,6 +189,7 @@ export class OfflineAudioAnalyzer {
     this.originSample = Math.max(0, Math.floor(options.originSample ?? 0));
     this.originSec = options.originSec ?? 0;
     this.totalFrames = computeTotalVideoFrames(this.length, sampleRate, fps);
+    if (options.stems) this.stems.copySourcesFrom(options.stems);
 
     this.fft = new RadixTwoFft(fftSize);
     this.window = new Float32Array(fftSize);
@@ -211,6 +219,7 @@ export class OfflineAudioAnalyzer {
   /** Returns every filter to its frame-0 state so repeated renders are bit-identical. */
   public reset(): void {
     this.core.reset(this.telemetry);
+    this.stems.reset(this.telemetry);
     this.smoothedMagnitude.fill(0);
     this.spectrumDb.fill(SILENCE_DB);
     this.core.beginFrame(this.telemetry, 0, this.dt);
@@ -284,6 +293,8 @@ export class OfflineAudioAnalyzer {
       -1,
       -1
     );
+    // Same follower code as the live preview, at this frame's stem time (silence before 0)
+    this.stems.process(t, t.uTime, dt, this.strobeLimiter);
     return t;
   }
 }

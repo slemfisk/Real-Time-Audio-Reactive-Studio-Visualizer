@@ -6,6 +6,8 @@ import { studioAudioEngine } from '../audio/audioEngine';
 import { RotaryKnob } from './RotaryKnob';
 import { ColorGradeControls, OverlayBrandingSection } from './GradeOverlayControls';
 import { DspCrossoversPanel } from './DspCrossoversPanel';
+import { StemSidechainPanel, useMissingStemSlots } from './StemSidechainPanel';
+import { STEM_SLOT_BY_SOURCE, STEM_SLOT_LABELS, isStemSource } from '../audio/stemSidechain';
 import { useAutomatedMacro, useLiveMidiVersion } from './useAutomatedMacro';
 import { MidiPanel } from './MidiPanel';
 import { FactoryPresetBrowser } from './FactoryPresetBrowser';
@@ -33,6 +35,10 @@ function modSourceOptions(crossoversHz: readonly number[]): Array<{ value: Modul
     { value: 'uRms', label: 'Master RMS Loudness' },
     { value: 'uPeak', label: 'True Peak Transient' },
     { value: 'uStereoWidth', label: 'Stereo Width (Side / Mid+Side)' },
+    { value: 'stemDrums', label: 'Stem: Drums' },
+    { value: 'stemBass', label: 'Stem: Bass' },
+    { value: 'stemVocals', label: 'Stem: Vocals' },
+    { value: 'stemOther', label: 'Stem: Other' },
     { value: 'lfoSine', label: 'Internal LFO (Sine)' },
     { value: 'lfoSaw', label: 'Internal LFO (Ramp)' },
   ];
@@ -84,6 +90,7 @@ export const RightStudioDrawer: React.FC = () => {
   const addModulation = useStudioStore((s) => s.addModulation);
   const updateModulation = useStudioStore((s) => s.updateModulation);
   const removeModulation = useStudioStore((s) => s.removeModulation);
+  const missingStems = useMissingStemSlots();
   const modSources = React.useMemo(() => modSourceOptions(dspConfig.crossoversHz), [dspConfig.crossoversHz]);
   // Timeline macro automation, shown on the controls it drives (base values are not changed)
   const autoReactivity = useAutomatedMacro('reactivityGain');
@@ -349,6 +356,7 @@ export const RightStudioDrawer: React.FC = () => {
             </section>
 
             <DspCrossoversPanel />
+            <StemSidechainPanel />
           </>
         )}
 
@@ -413,6 +421,11 @@ export const RightStudioDrawer: React.FC = () => {
                           </option>
                         ))}
                       </select>
+                      {isStemSource(route.source) && missingStems.includes(STEM_SLOT_BY_SOURCE[route.source]) && (
+                        <p className="mt-1 text-[10px] leading-snug text-amber-300/90">
+                          No {STEM_SLOT_LABELS[STEM_SLOT_BY_SOURCE[route.source]].toLowerCase()} stem loaded: reads 0. Load it under Inspector → Stem Sidechain.
+                        </p>
+                      )}
                     </div>
 
                     <div>
