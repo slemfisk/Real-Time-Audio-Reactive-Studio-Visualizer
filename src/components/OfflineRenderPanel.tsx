@@ -20,9 +20,12 @@ import {
   LARGE_IN_MEMORY_RENDER_BYTES,
   OFFLINE_AUDIO_BITRATE,
   OFFLINE_RENDER_FPS,
+  OFFLINE_RENDER_BITRATES_MBPS,
   OFFLINE_RENDER_PRESETS,
   OFFLINE_RENDER_PRESET_IDS,
   buildOfflineRenderFilename,
+  checkOfflineEncoderSupport,
+  resolveOfflineRenderPreset,
   computeClipFrames,
   computeLoopFadeFrames,
   discardEmptyOutputFile,
@@ -33,7 +36,9 @@ import {
   pickOfflineRenderFile,
   renderOfflineVideo,
   type OfflineClipOptions,
+  type OfflineEncoderSupport,
   type OfflineRenderDestination,
+  type OfflineRenderQuality,
   type OfflineRenderPresetId,
   type OfflineRenderProgress,
   type OfflineRenderResult,
@@ -214,6 +219,88 @@ const FrameGuideToggle: React.FC<{
   </div>
 );
 
+/** Pre-flight state of the requested size: null while the encoder probe runs. */
+type EncoderCheck = OfflineEncoderSupport | null;
+
+const QualitySelector: React.FC<{
+  presetId: OfflineRenderPresetId;
+  quality: OfflineRenderQuality;
+  onChange: (patch: Partial<OfflineRenderQuality>) => void;
+  check: EncoderCheck;
+  disabled: boolean;
+}> = ({ presetId, quality, onChange, check, disabled }) => {
+  const base = OFFLINE_RENDER_PRESETS[presetId];
+  const options: ReadonlyArray<{ id: OfflineRenderQuality['resolution']; label: string; size: string }> = [
+    { id: '1080p', label: '1080p (Standard)', size: `${base.width}×${base.height}` },
+    { id: '4k', label: '4K UHD', size: `${base.width * 2}×${base.height * 2}` },
+  ];
+  const segment = (active: boolean) =>
+    `rounded-lg border text-center transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+      active
+        ? 'bg-cyan-500/10 border-cyan-400/60 text-cyan-200'
+        : 'bg-[#09090B] border-white/10 text-[#A1A1AA] hover:border-white/25 hover:text-white'
+    }`;
+  return (
+    <div className="space-y-2">
+      <div className="grid grid-cols-[1fr_auto] gap-2">
+        <div role="group" aria-label="Export resolution" className="grid grid-cols-2 gap-2">
+          {options.map((o) => (
+            <button
+              key={o.id}
+              type="button"
+              aria-pressed={quality.resolution === o.id}
+              disabled={disabled}
+              onClick={() => onChange({ resolution: o.id })}
+              className={`px-2 py-1.5 ${segment(quality.resolution === o.id)}`}
+            >
+              <span className="block text-xs font-semibold leading-tight">{o.label}</span>
+              <span className="block font-mono tabular-nums text-[10px] leading-tight text-[#8A8A93]">{o.size}</span>
+            </button>
+          ))}
+        </div>
+        <div role="group" aria-label="Video bitrate" className="grid grid-cols-3 gap-1">
+          {OFFLINE_RENDER_BITRATES_MBPS.map((mbps) => (
+            <button
+              key={mbps}
+              type="button"
+              aria-pressed={quality.bitrateMbps === mbps}
+              disabled={disabled}
+              onClick={() => onChange({ bitrateMbps: mbps })}
+              className={`px-2 ${segment(quality.bitrateMbps === mbps)}`}
+            >
+              <span className="block font-mono tabular-nums text-xs font-semibold leading-tight">{mbps}</span>
+              <span className="block text-[10px] leading-tight text-[#8A8A93]">Mbps</span>
+            </button>
+          ))}
+        </div>
+      </div>
+      {quality.resolution === '4k' &&
+        (check === null ? (
+          <p className="flex items-center gap-1.5 text-[11px] text-[#8A8A93]" role="status">
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            Checking 4K encoder support…
+          </p>
+        ) : check.supported ? (
+          <p className="flex items-center gap-1.5 text-[11px] text-emerald-300" role="status">
+            <CheckCircle2 className="w-3.5 h-3.5" />
+            4K encoder ready · {check.codec} · {check.acceleration === 'prefer-hardware' ? 'hardware' : 'software'}
+          </p>
+        ) : (
+          <div
+            role="alert"
+            className="flex items-start gap-2 px-3 py-2 text-[11px] leading-snug text-amber-200 bg-amber-500/10 border border-amber-400/30 rounded-lg"
+          >
+            <TriangleAlert className="w-3.5 h-3.5 mt-0.5 shrink-0 text-amber-300" />
+            <span>
+              This browser or GPU can't encode the 4K profile. {check.reason} Renders fall back to 1080p at the
+              same bitrate.
+            </span>
+          </div>
+        ))}
+    </div>
+  );
+};
+
 export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ bridge }) => {
   const uploadedTrackName = useStudioStore((s) => s.uploadedTrackName);
   const postProcess = useStudioStore((s) => s.postProcess);
@@ -236,7 +323,30 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
   const setSeamlessLoop = useStudioStore((s) => s.setOfflineSeamlessLoop);
   const loopFadeSec = useStudioStore((s) => s.offlineLoopFadeSec);
   const setLoopFadeSec = useStudioStore((s) => s.setOfflineLoopFadeSec);
-  const preset = OFFLINE_RENDER_PRESETS[presetId];
+  const quality = useStudioStore((s) => s.offlineRenderQuality);
+  const setQuality = useStudioStore((s) => s.setOfflineRenderQuality);
+  const requestedPreset = resolveOfflineRenderPreset(presetId, quality);
+
+  // Encoder pre-flight for the requested size and bitrate (re-run when either changes)
+  const checkKey = `${requestedPreset.width}x${requestedPreset.height}@${requestedPreset.videoBitrate}`;
+  const [encoderCheck, setEncoderCheck] = useState<{ key: string; result: EncoderCheck }>({ key: '', result: null });
+  useEffect(() => {
+    let stale = false;
+    const canvas = bridge.getCanvas();
+    const gl = canvas ? (canvas.getContext('webgl2') as WebGL2RenderingContext | null) : null;
+    void checkOfflineEncoderSupport(requestedPreset, gl).then((result) => {
+      if (!stale) setEncoderCheck({ key: checkKey, result });
+    });
+    return () => {
+      stale = true;
+    };
+    // requestedPreset is fully described by checkKey
+  }, [checkKey, bridge]);
+  const check: EncoderCheck = encoderCheck.key === checkKey ? encoderCheck.result : null;
+  const uhdChecking = quality.resolution === '4k' && check === null;
+  const uhdFallback = quality.resolution === '4k' && check !== null && !check.supported;
+  // What a render started now encodes: 4K, or 1080p when the 4K profile is unsupported here
+  const preset = uhdFallback ? resolveOfflineRenderPreset(presetId, { ...quality, resolution: '1080p' }) : requestedPreset;
 
   const [sourceReady, setSourceReady] = useState(() =>
     studioAudioEngine.hasOfflineRenderableSource()
@@ -337,6 +447,7 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
     sourceType,
     stem !== null
   );
+  const startBlockedReason = disabledReason ?? (uhdChecking ? 'Checking 4K encoder support…' : null);
   const directToDisk = isDirectToDiskSupported();
 
   // Trim and tempo state belongs to one stem: a different stem starts from its full length
@@ -422,12 +533,16 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
   const handleStart = async () => {
     const renderer = bridge.getRenderer();
     const canvas = bridge.getCanvas();
-    if (!renderer || !canvas || running || disabledReason || pickingRef.current) return;
+    if (!renderer || !canvas || running || startBlockedReason || pickingRef.current) return;
 
     if (!trim || !stem) return;
 
     // The format and clip are fixed at click time: their controls are locked until this render ends
-    const renderPreset = OFFLINE_RENDER_PRESETS[useStudioStore.getState().offlineRenderPresetId];
+    const renderPreset = preset;
+    const fallbackNote =
+      uhdFallback && check
+        ? `4K is not available here (${check.reason?.replace(/\.$/, '') ?? 'encoder refused'}), so this render is 1080p.`
+        : null;
     const clip: OfflineClipOptions = {
       startSec: trim.startSec,
       endSec: trim.endSec,
@@ -445,7 +560,7 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
     // The save dialog must open before the first await, while the click's user activation lasts
     const picking = directToDisk ? pickOfflineRenderFile(suggestedName) : null;
     let destination: OfflineRenderDestination = { kind: 'memory' };
-    let note: string | null = null;
+    let note: string | null = fallbackNote;
     if (picking) {
       pickingRef.current = true;
       try {
@@ -454,7 +569,7 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
         // Dismissing the dialog backs out cleanly: nothing has been muted, started or written
         if (isAbortError(err)) return;
         const reason = (err instanceof Error ? err.message : String(err)).replace(/\.$/, '');
-        note = `The save dialog could not open (${reason}), so this render is kept in memory and downloaded when it finishes.`;
+        note = `${fallbackNote ? `${fallbackNote} ` : ''}The save dialog could not open (${reason}), so this render is kept in memory and downloaded when it finishes.`;
       } finally {
         pickingRef.current = false;
       }
@@ -531,7 +646,7 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
         rendered.totalFrames
       } frames (${rendered.durationSeconds.toFixed(3)} s${
         rendered.clip.seamlessLoop ? ', seamless loop' : ''
-      }) @ 60 fps in ${formatClock(rendered.wallSeconds * 1000)}`;
+      }) @ 60 fps in ${formatClock(rendered.wallSeconds * 1000)}${fallbackNote ? `. ${fallbackNote.replace(/\.$/, '')}` : ''}`;
       if (output.kind === 'memory') {
         const url = URL.createObjectURL(output.blob);
         setDownloadUrl(url);
@@ -707,6 +822,13 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
       {mode === 'single' && (
         <div className="space-y-2">
           <PresetSelector value={presetId} onChange={setPresetId} disabled={false} />
+          <QualitySelector
+            presetId={presetId}
+            quality={quality}
+            onChange={setQuality}
+            check={check}
+            disabled={batchRunning}
+          />
           <FrameGuideToggle
             checked={showFrameGuide}
             onChange={setShowFrameGuide}
@@ -888,14 +1010,14 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
               )}
               {/* Disabled buttons swallow hover, so the tooltip lives on a focusable wrapper */}
               <span
-                title={disabledReason ?? undefined}
-                tabIndex={disabledReason ? 0 : undefined}
+                title={startBlockedReason ?? undefined}
+                tabIndex={startBlockedReason ? 0 : undefined}
                 className="inline-flex rounded-lg"
               >
                 <button
                   type="button"
                   onClick={handleStart}
-                  disabled={disabledReason !== null}
+                  disabled={startBlockedReason !== null}
                   aria-describedby={disabledReason ? 'offline-render-disabled-reason' : undefined}
                   className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-cyan-500 hover:bg-cyan-400 disabled:bg-white/10 disabled:text-[#71717A] disabled:cursor-not-allowed disabled:pointer-events-none text-[#09090B] rounded-lg transition-colors whitespace-nowrap shrink-0"
                 >

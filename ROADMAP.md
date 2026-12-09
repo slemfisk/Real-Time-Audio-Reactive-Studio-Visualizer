@@ -83,3 +83,11 @@ Vektor DSP is a real-time WebGL2 audio-reactive studio visualizer with determini
 - [x] **Composite Optics:** `uChromaticAberration`, `uCameraShake` and `uVignette` (0–1) applied after bloom and before the grade and HUD, available as Patch Matrix targets and Timeline macro lanes. Safe Mode halves shake.
 - [x] **Cue Transitions:** Per-cue `crossfade`, `flash-bloom` and `glitch-tear` transition styles in the Scene Timeline.
 - [x] **Camera & Optics Panel:** Collapsible section in the Grading tab, locked during offline renders; camera mode, intensity, optics and transition styles persist in the store, Zod and `/p/:slug`.
+
+---
+
+## v3.1 — Studio Polish & Release Readiness (`feat/v3.1-studio-polish` · Implemented)
+*Editing safety, a 4K export profile and a clean production build.*
+- [x] **Undo / Redo:** Bounded 50-step history for scene and macro edits, Patch Matrix routes, grade and overlay, camera / optics, Timeline cues and preset loads; one knob drag is one step. `Ctrl/Cmd+Z`, `Ctrl+Shift+Z` / `Ctrl+Y` and top-bar buttons, ignored in text fields and locked during offline renders.
+- [x] **4K 60 fps Export:** 1080p (Standard) or 4K UHD (3840×2160 / 2160×3840 / 2160×2160) at 15 / 30 / 50 Mbps, with a `VideoEncoder.isConfigSupported()` and WebGL size pre-flight that warns and falls back to 1080p when 4K is unavailable.
+- [x] **Build & Assets:** SVG favicon (no `/favicon.ico` 404), Rolldown `codeSplitting` vendor groups and lazy-loaded exporters (main chunk 737 kB → 308 kB, no chunk-size warning).

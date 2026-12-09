@@ -21,10 +21,11 @@ import { midiController } from './midi/midiController';
 import { popoutStage } from './webgl/popoutStage';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import type { OfflineRenderBridge } from './components/OfflineRenderPanel';
-import { OFFLINE_RENDER_PRESETS } from './export/offlineVideoRenderer';
+import { OFFLINE_RENDER_PRESETS } from './export/renderPresets';
 import { PresetDrawer } from './components/PresetDrawer';
 import { RightStudioDrawer } from './components/RightStudioDrawer';
 import { StudioModals } from './components/StudioModals';
+import { TopTransportBar } from './components/TopTransportBar';
 import { TransportTelemetryBar } from './components/TransportTelemetryBar';
 import { FACTORY_PRESETS, useStudioStore } from './store/studioStore';
 import type { StudioPreset } from './types/studio';
@@ -50,7 +51,6 @@ function StudioWorkspace() {
   const performanceMode = useStudioStore((s) => s.performanceMode);
   const leftDrawerOpen = useStudioStore((s) => s.leftDrawerOpen);
   const rightDrawerOpen = useStudioStore((s) => s.rightDrawerOpen);
-  const rightTab = useStudioStore((s) => s.rightTab);
   const toasts = useStudioStore((s) => s.toasts);
   const uploadedTrackName = useStudioStore((s) => s.uploadedTrackName);
   const beatOverride = useStudioStore((s) => s.offlineBeatOverride);
@@ -60,15 +60,12 @@ function StudioWorkspace() {
 
   const setPerformanceMode = useStudioStore((s) => s.setPerformanceMode);
   const togglePerformanceMode = useStudioStore((s) => s.togglePerformanceMode);
-  const setLeftDrawerOpen = useStudioStore((s) => s.setLeftDrawerOpen);
-  const setRightDrawerOpen = useStudioStore((s) => s.setRightDrawerOpen);
-  const setRightTab = useStudioStore((s) => s.setRightTab);
   const setActiveModal = useStudioStore((s) => s.setActiveModal);
   const loadPreset = useStudioStore((s) => s.loadPreset);
   const pushToast = useStudioStore((s) => s.pushToast);
   const dismissToast = useStudioStore((s) => s.dismissToast);
 
-  const { user, signInWithGoogle, getFreshIdToken } = useAuth();
+  const { user, getFreshIdToken } = useAuth();
 
   // Sync AudioContext & Live Input state
   useEffect(() => {
@@ -380,13 +377,35 @@ function StudioWorkspace() {
     setAudioReady(studioAudioEngine.getContextState() === 'running');
   }, []);
 
-  // Studio Keyboard Shortcuts (Space, H, F, 1–7 factory presets, Escape)
+  // Studio Keyboard Shortcuts (Space, H, F, 1–7 factory presets, Escape, Ctrl/Cmd+Z undo, redo)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       // An offline render owns the canvas and audio: only its Cancel button may interrupt it
       if (useStudioStore.getState().offlineRenderActive) return;
 
       const target = e.target as HTMLElement | null;
+
+      // Undo / redo: text fields keep their own native undo; a focused knob does not
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const key = e.key.toLowerCase();
+        const isUndo = key === 'z' && !e.shiftKey;
+        const isRedo = (key === 'z' && e.shiftKey) || (key === 'y' && !e.shiftKey);
+        if (isUndo || isRedo) {
+          if (
+            target &&
+            (target.tagName === 'INPUT' ||
+              target.tagName === 'TEXTAREA' ||
+              target.tagName === 'SELECT' ||
+              target.isContentEditable)
+          ) {
+            return;
+          }
+          e.preventDefault();
+          if (isUndo) useStudioStore.getState().undo();
+          else useStudioStore.getState().redo();
+          return;
+        }
+      }
       if (
         target &&
         (target.tagName === 'INPUT' ||
@@ -476,103 +495,7 @@ function StudioWorkspace() {
       )}
 
       {/* Top Bar Contract: Strictly 1-Row, 3-Zone Navigation */}
-      {!performanceMode && (
-        <header className="fixed top-0 left-0 right-0 z-20 flex items-center justify-between gap-8 px-6 h-12 bg-[#09090B]/80 backdrop-blur-md border-b border-white/8">
-          {/* Zone 1: Single-line Brand Wordmark */}
-          <a
-            href="/"
-            onClick={(e) => {
-              e.preventDefault();
-              window.history.replaceState(null, '', '/');
-            }}
-            className="text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0"
-          >
-            Vektor DSP
-          </a>
-
-          {/* Zone 2: 5 Concise Single-Line Navigation Links */}
-          <nav className="hidden md:flex items-center gap-6 text-xs font-medium text-[#A1A1AA]">
-            <button
-              type="button"
-              onClick={() => setLeftDrawerOpen(!leftDrawerOpen)}
-              className={`hover:text-white underline-offset-4 hover:underline transition-colors whitespace-nowrap shrink-0 ${
-                leftDrawerOpen ? 'text-white underline decoration-cyan-400' : ''
-              }`}
-            >
-              Presets
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (rightDrawerOpen && rightTab === 'inspector') {
-                  setRightDrawerOpen(false);
-                } else {
-                  setRightTab('inspector');
-                }
-              }}
-              className={`hover:text-white underline-offset-4 hover:underline transition-colors whitespace-nowrap shrink-0 ${
-                rightDrawerOpen && rightTab === 'inspector'
-                  ? 'text-white underline decoration-cyan-400'
-                  : ''
-              }`}
-            >
-              Inspector
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (rightDrawerOpen && rightTab === 'matrix') {
-                  setRightDrawerOpen(false);
-                } else {
-                  setRightTab('matrix');
-                }
-              }}
-              className={`hover:text-white underline-offset-4 hover:underline transition-colors whitespace-nowrap shrink-0 ${
-                rightDrawerOpen && rightTab === 'matrix'
-                  ? 'text-white underline decoration-cyan-400'
-                  : ''
-              }`}
-            >
-              Patch Matrix
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveModal('audio')}
-              className="hover:text-white underline-offset-4 hover:underline transition-colors whitespace-nowrap shrink-0"
-            >
-              Audio Routing
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveModal('export')}
-              className="hover:text-white underline-offset-4 hover:underline transition-colors whitespace-nowrap shrink-0"
-            >
-              Export Video
-            </button>
-          </nav>
-
-          {/* Zone 3: 1 Primary Action */}
-          <div className="flex items-center shrink-0">
-            {user ? (
-              <button
-                type="button"
-                onClick={() => setActiveModal('save')}
-                className="px-3.5 py-1.5 text-xs font-semibold bg-cyan-500 hover:bg-cyan-400 text-[#09090B] rounded-lg transition-colors whitespace-nowrap shrink-0"
-              >
-                Save Patch
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => signInWithGoogle()}
-                className="px-3.5 py-1.5 text-xs font-semibold bg-white hover:bg-white/90 text-[#09090B] rounded-lg transition-colors whitespace-nowrap shrink-0"
-              >
-                Sign In
-              </button>
-            )}
-          </div>
-        </header>
-      )}
+      {!performanceMode && <TopTransportBar />}
 
       {/* Autoplay Gesture Gate Banner (non-blocking ambient shader continues behind it) */}
       {!audioReady && !performanceMode && (

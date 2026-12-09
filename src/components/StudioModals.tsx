@@ -1,9 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   Check,
   Copy,
   Download,
   Film,
+  Loader2,
   Lock,
   Mic,
   Radio,
@@ -13,10 +14,13 @@ import {
 } from 'lucide-react';
 import { studioAudioEngine } from '../audio/audioEngine';
 import { useAuth } from '../context/AuthContext';
-import { recordStudioCanvasVideo, type VideoExportResult } from '../export/videoExporter';
+import type { VideoExportResult } from '../export/videoExporter';
 import { useStudioStore } from '../store/studioStore';
 import type { AudioDeviceOption, StudioPreset, TestSignalMode } from '../types/studio';
-import { OfflineRenderPanel, type OfflineRenderBridge } from './OfflineRenderPanel';
+import type { OfflineRenderBridge } from './OfflineRenderPanel';
+
+// The exporters (WebCodecs + mp4-muxer) load when the export dialog first needs them
+const OfflineRenderPanel = lazy(() => import('./OfflineRenderPanel').then((m) => ({ default: m.OfflineRenderPanel })));
 
 interface StudioModalsProps {
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
@@ -253,6 +257,7 @@ export const StudioModals: React.FC<StudioModalsProps> = ({
     abortExportRef.current = abortController;
 
     try {
+      const { recordStudioCanvasVideo } = await import('../export/videoExporter');
       const result = await recordStudioCanvasVideo(
         {
           canvas: canvasRef.current,
@@ -621,7 +626,16 @@ export const StudioModals: React.FC<StudioModalsProps> = ({
 
             {exportMode === 'offline' ? (
               <div className="p-6">
-                <OfflineRenderPanel bridge={offlineRenderBridge} />
+                <Suspense
+                  fallback={
+                    <p className="flex items-center gap-2 text-xs text-[#8A8A93]" role="status">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      Loading the offline renderer…
+                    </p>
+                  }
+                >
+                  <OfflineRenderPanel bridge={offlineRenderBridge} />
+                </Suspense>
               </div>
             ) : (
               <div className="p-6 space-y-5">
