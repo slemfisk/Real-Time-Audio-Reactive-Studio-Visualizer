@@ -23,53 +23,22 @@ import { loadOverlayFonts } from '../webgl/overlayCompositor';
 export const OFFLINE_RENDER_FPS = 60;
 export const OFFLINE_AUDIO_BITRATE = 192_000;
 
-export type OfflineRenderPresetId = '16x9' | '9x16' | '1x1';
-
-/** An export format. Every preset renders at DPR 1, 60 fps, H.264 High (avc1.64002a first). */
-export interface OfflineRenderPreset {
-  id: OfflineRenderPresetId;
-  /** Aspect ratio as shown on the selector, e.g. "9:16". */
-  aspectLabel: string;
-  name: string;
-  usage: string;
-  /** Coded size in pixels: the canvas, the FBOs, the encoder and the MP4 track all use it. */
-  width: number;
-  height: number;
-  videoBitrate: number;
-}
-
-export const OFFLINE_RENDER_PRESETS: Readonly<Record<OfflineRenderPresetId, OfflineRenderPreset>> = {
-  '16x9': {
-    id: '16x9',
-    aspectLabel: '16:9',
-    name: 'Landscape',
-    usage: 'YouTube / Studio',
-    width: 1920,
-    height: 1080,
-    videoBitrate: 16_000_000,
-  },
-  '9x16': {
-    id: '9x16',
-    aspectLabel: '9:16',
-    name: 'Vertical',
-    usage: 'Reels / TikTok / Spotify Canvas',
-    width: 1080,
-    height: 1920,
-    videoBitrate: 16_000_000,
-  },
-  '1x1': {
-    id: '1x1',
-    aspectLabel: '1:1',
-    name: 'Square',
-    usage: 'Feed / Release Cover',
-    width: 1080,
-    height: 1080,
-    videoBitrate: 12_000_000,
-  },
-};
-
-/** Selector order. */
-export const OFFLINE_RENDER_PRESET_IDS: readonly OfflineRenderPresetId[] = ['16x9', '9x16', '1x1'];
+export {
+  OFFLINE_RENDER_PRESETS,
+  OFFLINE_RENDER_PRESET_IDS,
+  OFFLINE_RENDER_BITRATES_MBPS,
+  DEFAULT_OFFLINE_RENDER_QUALITY,
+  isOfflineRenderBitrate,
+  resolveOfflineRenderPreset,
+} from './renderPresets';
+export type {
+  OfflineRenderPresetId,
+  OfflineRenderPreset,
+  OfflineRenderResolution,
+  OfflineRenderBitrateMbps,
+  OfflineRenderQuality,
+} from './renderPresets';
+import type { OfflineRenderPreset } from './renderPresets';
 
 const KEYFRAME_INTERVAL_FRAMES = 120; // one IDR every 2 s
 const MAX_VIDEO_ENCODE_QUEUE = 4;
@@ -148,6 +117,22 @@ export function estimateOfflineRenderBytes(durationSeconds: number, videoBitrate
  * - Main 4.2 (…2a): last resort for encoders without High profile.
  */
 const VIDEO_CODEC_CANDIDATES = ['avc1.64002a', 'avc1.640032', 'avc1.640028', 'avc1.4d002a'] as const;
+
+/**
+ * 4K candidates. 3840x2160 and 2160x3840 are 32,400 macroblocks (x 60 = 1,944,000 per second) and
+ * 2160x2160 is 18,225 (1,093,500 per second): all need Level 5.2 (<= 36,864 per frame, 2,073,600
+ * per second). High 5.2 first, then High 6.0 for encoders that only advertise the newer levels,
+ * then Main 5.2.
+ */
+const VIDEO_CODEC_CANDIDATES_UHD = ['avc1.640034', 'avc1.64003c', 'avc1.4d0034'] as const;
+
+/** Level 4.2's macroblock rate: above it the 4K candidate list applies. */
+const LEVEL_42_MAX_MB_PER_SEC = 522_240;
+
+function videoCodecCandidates(preset: OfflineRenderPreset): readonly string[] {
+  const mbPerSec = Math.ceil(preset.width / 16) * Math.ceil(preset.height / 16) * OFFLINE_RENDER_FPS;
+  return mbPerSec > LEVEL_42_MAX_MB_PER_SEC ? VIDEO_CODEC_CANDIDATES_UHD : VIDEO_CODEC_CANDIDATES;
+}
 
 type AccelerationPreference = 'prefer-hardware' | 'prefer-software';
 
@@ -291,7 +276,8 @@ export function buildOfflineRenderFilename(
   { durationSec, bpm, loop }: OfflineRenderFilenameInfo
 ): string {
   const tempo = bpm !== null && Number.isFinite(bpm) ? `-${Math.round(bpm * 10) / 10}bpm` : '';
-  return `vektor-dsp-${preset.id}-${formatClipSeconds(durationSec)}s${tempo}${loop ? '-loop' : ''}.mp4`;
+  const res = preset.resolution === '4k' ? '-4k' : '';
+  return `vektor-dsp-${preset.id}${res}-${formatClipSeconds(durationSec)}s${tempo}${loop ? '-loop' : ''}.mp4`;
 }
 
 /**
@@ -505,7 +491,7 @@ async function probeVideoEncoders(preset: OfflineRenderPreset): Promise<VideoEnc
   const plans: VideoEncodePlan[] = [];
   const preferences: AccelerationPreference[] = ['prefer-hardware', 'prefer-software'];
   for (const acceleration of preferences) {
-    for (const codec of VIDEO_CODEC_CANDIDATES) {
+    for (const codec of videoCodecCandidates(preset)) {
       const config: VideoEncoderConfig = {
         codec,
         width: preset.width,
@@ -528,6 +514,58 @@ async function probeVideoEncoders(preset: OfflineRenderPreset): Promise<VideoEnc
     }
   }
   return plans;
+}
+
+export interface OfflineEncoderSupport {
+  supported: boolean;
+  /** First accepted codec string and its acceleration tier, when supported. */
+  codec: string | null;
+  acceleration: AccelerationPreference | null;
+  /** Why it is not supported, in plain words. */
+  reason: string | null;
+}
+
+/**
+ * Pre-flight for a render size: runs the same VideoEncoder.isConfigSupported() probe the render
+ * uses, and checks the WebGL2 context can hold frames that large. Never throws.
+ */
+export async function checkOfflineEncoderSupport(
+  preset: OfflineRenderPreset,
+  gl: WebGL2RenderingContext | null
+): Promise<OfflineEncoderSupport> {
+  const size = `${preset.width}×${preset.height}`;
+  if (!isOfflineRenderSupported()) {
+    return { supported: false, codec: null, acceleration: null, reason: 'This browser has no WebCodecs video encoder.' };
+  }
+  if (gl) {
+    const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
+    const maxRb = gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) as number;
+    const dims = gl.getParameter(gl.MAX_VIEWPORT_DIMS) as Int32Array;
+    const limit = Math.min(maxTex, maxRb);
+    if (preset.width > limit || preset.height > limit || preset.width > dims[0] || preset.height > dims[1]) {
+      return {
+        supported: false,
+        codec: null,
+        acceleration: null,
+        reason: `The GPU's WebGL2 limit (${Math.min(limit, dims[0], dims[1])} px) is below ${size}.`,
+      };
+    }
+  }
+  try {
+    const plans = await probeVideoEncoders(preset);
+    if (plans.length === 0) {
+      return {
+        supported: false,
+        codec: null,
+        acceleration: null,
+        reason: `No H.264 encoder here accepts ${size} @ 60 fps at ${preset.videoBitrate / 1_000_000} Mbps.`,
+      };
+    }
+    const plan = plans[0];
+    return { supported: true, codec: plan.config.codec, acceleration: plan.acceleration, reason: null };
+  } catch (err) {
+    return { supported: false, codec: null, acceleration: null, reason: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 async function probeAudioEncoder(buffer: AudioBuffer): Promise<AudioEncodePlan> {

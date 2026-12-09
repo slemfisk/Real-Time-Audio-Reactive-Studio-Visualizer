@@ -1,5 +1,10 @@
 import { create } from 'zustand';
-import type { OfflineRenderPresetId } from '../export/offlineVideoRenderer';
+import {
+  DEFAULT_OFFLINE_RENDER_QUALITY,
+  isOfflineRenderBitrate,
+  type OfflineRenderPresetId,
+  type OfflineRenderQuality,
+} from '../export/renderPresets';
 
 import { normalizeCamera, normalizeOverlay, normalizePostProcess } from '../shared/postFx';
 import { normalizeDspConfig } from '../shared/dspConfig';
@@ -473,6 +478,8 @@ interface StudioStoreState {
   offlineRenderActive: boolean;
   /** Export format of the offline renderer (aspect, size, bitrate). */
   offlineRenderPresetId: OfflineRenderPresetId;
+  /** Resolution (1080p / 4K UHD) and bitrate of single offline renders. */
+  offlineRenderQuality: OfflineRenderQuality;
   /** Previews the selected preset's framing on the live canvas, with dark bars around it. */
   showFrameGuide: boolean;
   /**
@@ -503,6 +510,9 @@ interface StudioStoreState {
    */
   presetLoadSerial: number;
   toasts: StudioToast[];
+  /** Undo / redo availability (the stacks themselves live outside the store). */
+  canUndo: boolean;
+  canRedo: boolean;
 
   // Actions
   /** Switches scene; an unregistered ID is refused with an error toast. Ignored during an offline render. */
@@ -546,6 +556,8 @@ interface StudioStoreState {
   setUploadedTrackName: (name: string | null) => void;
   setOfflineRenderActive: (active: boolean) => void;
   setOfflineRenderPresetId: (id: OfflineRenderPresetId) => void;
+  /** Ignored while an offline render runs; an unknown bitrate is refused. */
+  setOfflineRenderQuality: (patch: Partial<OfflineRenderQuality>) => void;
   setShowFrameGuide: (show: boolean) => void;
   // The trim / tempo / loop setters do nothing while an offline render runs
   setOfflineTrim: (trim: OfflineTrimRange | null) => void;
@@ -565,9 +577,66 @@ interface StudioStoreState {
   setStageOutputActive: (active: boolean) => void;
   pushToast: (kind: StudioToastKind, message: string) => void;
   dismissToast: (id: string) => void;
+  /**
+   * Steps back / forward through patch edits (scene, macros, Patch Matrix routes, grade, overlay,
+   * camera / optics, timeline, preset loads). Both do nothing while an offline render runs.
+   */
+  undo: () => void;
+  redo: () => void;
 }
 
 const { restoreNotice, ...initial } = loadInitialWorkspace();
+
+// ---- Undo / redo -------------------------------------------------------------------------------
+// A snapshot is the patch document by reference: every setter replaces these objects instead of
+// mutating them, so a snapshot costs six references, not a copy.
+interface PatchSnapshot {
+  activePresetName: string;
+  activePresetSlug: string | null;
+  shaderId: ShaderSceneId;
+  uniforms: Record<string, number | number[]>;
+  modulations: ModulationRoute[];
+  postProcess: PostProcessConfig;
+}
+
+const HISTORY_LIMIT = 50;
+/** Repeated edits of one control closer together than this are one undo step (a knob drag). */
+const HISTORY_COALESCE_MS = 750;
+const historyPast: PatchSnapshot[] = [];
+const historyFuture: PatchSnapshot[] = [];
+let lastHistoryKey: string | null = null;
+let lastHistoryAt = 0;
+
+function snapshotPatch(s: PatchSnapshot): PatchSnapshot {
+  return {
+    activePresetName: s.activePresetName,
+    activePresetSlug: s.activePresetSlug,
+    shaderId: s.shaderId,
+    uniforms: s.uniforms,
+    modulations: s.modulations,
+    postProcess: s.postProcess,
+  };
+}
+
+/**
+ * Records the patch as it is before an edit. `key` names the control being edited: further edits
+ * with the same key within HISTORY_COALESCE_MS join the same step. null always starts a step.
+ */
+function recordHistory(
+  get: () => StudioStoreState,
+  set: (partial: Partial<StudioStoreState>) => void,
+  key: string | null
+): void {
+  const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const coalesce = key !== null && key === lastHistoryKey && now - lastHistoryAt < HISTORY_COALESCE_MS;
+  lastHistoryKey = key;
+  lastHistoryAt = now;
+  if (coalesce) return;
+  historyPast.push(snapshotPatch(get()));
+  if (historyPast.length > HISTORY_LIMIT) historyPast.shift();
+  historyFuture.length = 0;
+  if (!get().canUndo || get().canRedo) set({ canUndo: true, canRedo: false });
+}
 /** Bumped by every logo upload / clear, so a slow decode cannot replace a newer choice. */
 let logoLoadToken = 0;
 
@@ -581,6 +650,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   uploadedTrackName: null,
   offlineRenderActive: false,
   offlineRenderPresetId: '16x9',
+  offlineRenderQuality: { ...DEFAULT_OFFLINE_RENDER_QUALITY },
   showFrameGuide: false,
   offlineTrim: null,
   offlineBeatOverride: null,
@@ -594,6 +664,8 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   stageOutputActive: false,
   presetLoadSerial: 0,
   toasts: [],
+  canUndo: false,
+  canRedo: false,
 
   setShaderScene: (shaderId) => {
     if (get().offlineRenderActive) return;
@@ -601,6 +673,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
       get().pushToast('error', `Unknown scene ${describeSceneId(shaderId)}; the current scene was kept.`);
       return;
     }
+    recordHistory(get, set, null);
     const scene = SHADER_SCENE_BY_ID[shaderId];
     const currentUniforms = { ...get().uniforms };
     for (const p of scene.parameters) {
@@ -615,6 +688,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   },
 
   setUniform: (key, value) => {
+    recordHistory(get, set, `uniform:${key}`);
     set((s) => ({
       uniforms: { ...s.uniforms, [key]: value },
     }));
@@ -625,6 +699,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
     const def = SHADER_SCENE_BY_ID[get().shaderId].parameters.find((p) => p.key === key);
     if (!def) return;
     const val = Array.isArray(def.defaultValue) ? [...def.defaultValue] : def.defaultValue;
+    recordHistory(get, set, null);
     set((s) => ({
       uniforms: { ...s.uniforms, [key]: val },
     }));
@@ -637,18 +712,23 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   },
 
   setPostProcess: (patch) => {
+    // Safe Mode is a viewer-safety setting, not part of the edit history (undo never restores it)
+    const keys = Object.keys(patch).filter((k) => k !== 'strobeLimiter');
+    if (keys.length > 0) recordHistory(get, set, `post:${keys.sort().join(',')}`);
     set((s) => ({ postProcess: { ...s.postProcess, ...patch } }));
     persistWorkspace(get());
   },
 
   setCamera: (patch) => {
     if (get().offlineRenderActive) return;
+    recordHistory(get, set, `camera:${Object.keys(patch).sort().join(',')}`);
     set((s) => ({ postProcess: { ...s.postProcess, camera: normalizeCamera({ ...s.postProcess.camera, ...patch }) } }));
     persistWorkspace(get());
   },
 
   setOptics: (patch) => {
     if (get().offlineRenderActive) return;
+    recordHistory(get, set, `optics:${Object.keys(patch).sort().join(',')}`);
     const clamp01 = (v: number | undefined, fallback: number) =>
       typeof v === 'number' && Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : fallback;
     set((s) => ({
@@ -663,18 +743,21 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
 
   setColorGrade: (grade) => {
     if (get().offlineRenderActive) return;
+    recordHistory(get, set, null);
     set((s) => ({ postProcess: normalizePostProcess({ ...s.postProcess, colorGrade: grade }) }));
     persistWorkspace(get());
   },
 
   setGradeIntensity: (intensity) => {
     if (get().offlineRenderActive || !Number.isFinite(intensity)) return;
+    recordHistory(get, set, 'gradeIntensity');
     set((s) => ({ postProcess: normalizePostProcess({ ...s.postProcess, gradeIntensity: intensity }) }));
     persistWorkspace(get());
   },
 
   setOverlay: (patch) => {
     if (get().offlineRenderActive) return;
+    recordHistory(get, set, `overlay:${Object.keys(patch).sort().join(',')}`);
     set((s) => ({
       postProcess: { ...s.postProcess, overlay: normalizeOverlay({ ...s.postProcess.overlay, ...patch }) },
     }));
@@ -717,6 +800,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
 
   setTimeline: (timeline) => {
     if (get().offlineRenderActive) return;
+    recordHistory(get, set, 'timeline');
     set((s) => ({ postProcess: { ...s.postProcess, timeline: normalizeTimeline(timeline) } }));
     persistWorkspace(get());
   },
@@ -747,6 +831,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
       curve: partial?.curve || 'linear',
       sensitivity: partial?.sensitivity ?? 1.0,
     };
+    recordHistory(get, set, null);
     set((s) => ({
       modulations: [...s.modulations.slice(0, 23), newRoute],
     }));
@@ -754,6 +839,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   },
 
   updateModulation: (id, patch) => {
+    recordHistory(get, set, `route:${id}:${Object.keys(patch).sort().join(',')}`);
     set((s) => ({
       modulations: s.modulations.map((m) => (m.id === id ? { ...m, ...patch } : m)),
     }));
@@ -761,6 +847,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   },
 
   removeModulation: (id) => {
+    recordHistory(get, set, null);
     set((s) => ({
       modulations: s.modulations.filter((m) => m.id !== id),
     }));
@@ -789,6 +876,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
           strobeLimiter: current.strobeLimiter,
         }
       : preset.postProcess;
+    recordHistory(get, set, null);
     set((s) => ({
       activePresetName: preset.name,
       activePresetSlug: preset.slug || null,
@@ -818,6 +906,16 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   // The preset is part of what a render reads, so it cannot change while one runs
   setOfflineRenderPresetId: (id) => {
     if (!get().offlineRenderActive) set({ offlineRenderPresetId: id });
+  },
+  setOfflineRenderQuality: (patch) => {
+    if (get().offlineRenderActive) return;
+    const current = get().offlineRenderQuality;
+    const resolution =
+      patch.resolution === '1080p' || patch.resolution === '4k' ? patch.resolution : current.resolution;
+    const bitrateMbps = isOfflineRenderBitrate(patch.bitrateMbps) ? patch.bitrateMbps : current.bitrateMbps;
+    if (resolution !== current.resolution || bitrateMbps !== current.bitrateMbps) {
+      set({ offlineRenderQuality: { resolution, bitrateMbps } });
+    }
   },
   setShowFrameGuide: (show) => set({ showFrameGuide: show }),
   setOfflineTrim: (trim) => {
@@ -907,7 +1005,33 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
       toasts: s.toasts.filter((t) => t.id !== id),
     }));
   },
+  undo: () => {
+    if (get().offlineRenderActive || historyPast.length === 0) return;
+    const target = historyPast.pop()!;
+    historyFuture.push(snapshotPatch(get()));
+    applyHistorySnapshot(target);
+  },
+  redo: () => {
+    if (get().offlineRenderActive || historyFuture.length === 0) return;
+    const target = historyFuture.pop()!;
+    historyPast.push(snapshotPatch(get()));
+    applyHistorySnapshot(target);
+  },
 }));
+
+/** Restores a history snapshot; the session's Safe Mode setting is kept as it is now. */
+function applyHistorySnapshot(target: PatchSnapshot): void {
+  lastHistoryKey = null;
+  useStudioStore.setState((s) => ({
+    ...target,
+    postProcess: { ...target.postProcess, strobeLimiter: s.postProcess.strobeLimiter },
+    // A different scene starts from a clean feedback buffer, as a preset load does
+    presetLoadSerial: target.shaderId !== s.shaderId ? s.presetLoadSerial + 1 : s.presetLoadSerial,
+    canUndo: historyPast.length > 0,
+    canRedo: historyFuture.length > 0,
+  }));
+  persistWorkspace(useStudioStore.getState());
+}
 
 if (restoreNotice) {
   console.warn(`[studio] ${restoreNotice}`);
