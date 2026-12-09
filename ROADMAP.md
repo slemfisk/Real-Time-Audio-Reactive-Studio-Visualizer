@@ -65,14 +65,14 @@ Vektor DSP is a real-time WebGL2 audio-reactive studio visualizer with determini
 
 # v3.0
 
-## Milestone 7 — Multi-Stem Sidechain Reactivity (`feat/v3-multi-stem-reactivity` · In progress)
+## Milestone 7 — Multi-Stem Sidechain Reactivity (`feat/v3-multi-stem-reactivity` · Implemented)
 *Drive visuals from isolated drums, bass, vocals and other stems while the Master track stays the only audible and exported audio.*
-- [ ] **Silent Sidechain Slots:** Four optional stems (`drums`, `bass`, `vocals`, `other`) alongside the Master track, never routed to `audioCtx.destination` and never muxed into the MP4.
-- [ ] **Sample-Locked Live Sync:** Stems start, stop, seek and loop at the Master's exact `audioCtx.currentTime` offset, each feeding a pre-allocated analyser for a normalized `0.0–1.0` energy + transient signal.
-- [ ] **Offline 60 fps Parity:** Stem buffers decoded once before the render loop and evaluated at `t = startSec + i / 60`, including the 1-second warm-up pre-roll and Seamless Loop crossfade, with pre-allocated scratch buffers.
-- [ ] **Patch Matrix Sources:** `Stem: Drums`, `Stem: Bass`, `Stem: Vocals`, `Stem: Other`; unloaded slots output a clean `0.0`.
-- [ ] **Persistence:** Stem routings persist in `/p/:slug` (Zod + Drizzle); stem audio stays in local session memory only, with an indicator when a loaded patch expects a stem that is not loaded.
-- [ ] **Stem Sidechain Panel:** Collapsible section with drag-and-drop / file-picker slots, filename, live activity meter and clear button, locked during offline renders, releasing buffers and nodes on clear or unload.
+- [x] **Silent Sidechain Slots:** Four optional stems (`drums`, `bass`, `vocals`, `other`) alongside the Master track, never routed to `audioCtx.destination` and never muxed into the MP4.
+- [x] **Sample-Locked Live Sync:** Stems start, stop, seek and loop at the Master's exact `audioCtx.currentTime` offset, each feeding a pre-allocated analyser for a normalized `0.0–1.0` energy + transient signal.
+- [x] **Offline 60 fps Parity:** Stem buffers decoded once before the render loop and evaluated at `t = startSec + i / 60`, including the 1-second warm-up pre-roll and Seamless Loop crossfade, with pre-allocated scratch buffers.
+- [x] **Patch Matrix Sources:** `Stem: Drums`, `Stem: Bass`, `Stem: Vocals`, `Stem: Other`; unloaded slots output a clean `0.0`.
+- [x] **Persistence:** Stem routings persist in `/p/:slug` (Zod + Drizzle); stem audio stays in local session memory only, with an indicator when a loaded patch expects a stem that is not loaded.
+- [x] **Stem Sidechain Panel:** Collapsible section with drag-and-drop / file-picker slots, filename, live activity meter and clear button, locked during offline renders, releasing buffers and nodes on clear or unload.
 
 ---
 
