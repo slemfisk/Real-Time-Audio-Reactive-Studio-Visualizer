@@ -1,4 +1,6 @@
 import type {
+  CameraConfig,
+  CameraMode,
   ColorGradeId,
   OverlayAnchor,
   OverlayConfig,
@@ -6,6 +8,7 @@ import type {
   StoredPostProcessConfig,
 } from '../types/studio';
 import { normalizeTimeline } from './timeline';
+import { CAMERA_MODES, DEFAULT_CAMERA } from '../webgl/cameraRig';
 
 /** Order matters: the index is the composite shader's uColorGrade value (0 = none). */
 export const COLOR_GRADE_IDS = [
@@ -111,6 +114,20 @@ export function normalizeOverlay(raw: unknown): OverlayConfig {
   };
 }
 
+function isCameraMode(value: unknown): value is CameraMode {
+  return typeof value === 'string' && (CAMERA_MODES as readonly string[]).includes(value);
+}
+
+/** Camera settings from storage or a patch; missing (older patches) = static, no shake. */
+export function normalizeCamera(raw: unknown): CameraConfig {
+  const c = (raw && typeof raw === 'object' ? raw : {}) as Partial<Record<keyof CameraConfig, unknown>>;
+  return {
+    mode: isCameraMode(c.mode) ? c.mode : DEFAULT_CAMERA.mode,
+    intensity: clampNumber(c.intensity, 0, 1, DEFAULT_CAMERA.intensity),
+    shake: clampNumber(c.shake, 0, 1, DEFAULT_CAMERA.shake),
+  };
+}
+
 /**
  * A complete PostProcessConfig from a stored one: patches saved before grading and overlays
  * existed load as Neutral with the overlay off, so they look exactly as they did.
@@ -122,5 +139,7 @@ export function normalizePostProcess(pp: StoredPostProcessConfig): PostProcessCo
     gradeIntensity: clampNumber(pp.gradeIntensity, 0, 1, 1),
     overlay: normalizeOverlay(pp.overlay),
     timeline: normalizeTimeline(pp.timeline),
+    camera: normalizeCamera(pp.camera),
+    vignette: clampNumber(pp.vignette, 0, 1, 0),
   };
 }

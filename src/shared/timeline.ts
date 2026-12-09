@@ -1,5 +1,6 @@
 import { isShaderSceneId } from './sceneRegistry';
 import type {
+  CueTransition,
   MacroKeyframe,
   MacroLane,
   SceneCue,
@@ -14,7 +15,23 @@ export const TIMELINE_MACRO_IDS = [
   'bloomIntensity',
   'geometryScale',
   'colorGradeIntensity',
+  'chromaticAberration',
+  'cameraShake',
+  'vignette',
 ] as const satisfies readonly TimelineMacroId[];
+
+/** Order matters: the index is the transition shader's uStyle value. */
+export const CUE_TRANSITIONS = ['crossfade', 'flash-bloom', 'glitch-tear'] as const satisfies readonly CueTransition[];
+
+export const CUE_TRANSITION_LABELS: Readonly<Record<CueTransition, string>> = {
+  crossfade: 'Crossfade',
+  'flash-bloom': 'Flash Bloom',
+  'glitch-tear': 'Glitch Tear',
+};
+
+function isCueTransition(v: unknown): v is CueTransition {
+  return typeof v === 'string' && (CUE_TRANSITIONS as readonly string[]).includes(v);
+}
 
 export interface TimelineMacroSpec {
   label: string;
@@ -65,6 +82,33 @@ export const TIMELINE_MACROS: Readonly<Record<TimelineMacroId, TimelineMacroSpec
     kind: 'absolute',
     hint: 'Replaces the color grade intensity (no effect while the grade is Neutral).',
   },
+  chromaticAberration: {
+    label: 'Chromatic Aberration',
+    min: 0,
+    max: 1,
+    step: 0.01,
+    defaultValue: 0.2,
+    kind: 'absolute',
+    hint: 'Replaces the lens chromatic aberration; modulation routes still add on top.',
+  },
+  cameraShake: {
+    label: 'Camera Shake',
+    min: 0,
+    max: 1,
+    step: 0.01,
+    defaultValue: 0.3,
+    kind: 'absolute',
+    hint: 'Replaces the camera shake amount; modulation routes still add on top.',
+  },
+  vignette: {
+    label: 'Vignette',
+    min: 0,
+    max: 1,
+    step: 0.01,
+    defaultValue: 0.4,
+    kind: 'absolute',
+    hint: 'Replaces the lens vignette; modulation routes still add on top.',
+  },
 };
 
 export const TIMELINE_MAX_BAR = 999;
@@ -103,6 +147,7 @@ function normalizeCue(raw: unknown): SceneCue | null {
     bar: clamp(Math.round(c.bar), 1, TIMELINE_MAX_BAR),
     sceneId: c.sceneId,
     fadeSec: isFiniteNumber(c.fadeSec) ? clamp(Math.round(c.fadeSec * 100) / 100, 0, CUE_FADE_MAX_SEC) : 0,
+    transition: isCueTransition(c.transition) ? c.transition : 'crossfade',
   };
 }
 

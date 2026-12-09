@@ -10,9 +10,11 @@ import {
   TIMELINE_MACRO_IDS,
   formatBarPosition,
   makeTimelineId,
+  CUE_TRANSITIONS,
+  CUE_TRANSITION_LABELS,
 } from '../shared/timeline';
 import { useStudioStore } from '../store/studioStore';
-import type { MacroKeyframe, SceneCue, TimelineConfig, TimelineCurve, TimelineMacroId } from '../types/studio';
+import type { CueTransition, MacroKeyframe, SceneCue, TimelineConfig, TimelineCurve, TimelineMacroId } from '../types/studio';
 import { SHADER_SCENE_BY_ID } from '../webgl/shaders';
 
 const PX_PER_BAR = 18;
@@ -102,7 +104,7 @@ export const SceneTimeline: React.FC = () => {
     const showing =
       [...timeline.cues].reverse().find((c) => c.bar <= bar)?.sceneId ?? baseSceneId;
     const nextId = SHADER_SCENE_IDS[(SHADER_SCENE_IDS.indexOf(showing) + 1) % SHADER_SCENE_IDS.length];
-    const cue: SceneCue = { id: makeTimelineId('cue'), bar, sceneId: nextId, fadeSec: 0 };
+    const cue: SceneCue = { id: makeTimelineId('cue'), bar, sceneId: nextId, fadeSec: 0, transition: 'crossfade' };
     update({ ...timeline, enabled: true, cues: [...timeline.cues.filter((c) => c.bar !== bar), cue] });
     setSelection({ kind: 'cue', id: cue.id });
   };
@@ -396,6 +398,20 @@ export const SceneTimeline: React.FC = () => {
                       {selectedCue.fadeSec === 0 ? 'cut' : `${selectedCue.fadeSec.toFixed(2)}s`}
                     </span>
                   </label>
+                  <select
+                    aria-label="Cue transition style"
+                    title="How this cue's fade looks (needs a fade above 0)"
+                    value={selectedCue.transition}
+                    disabled={locked || selectedCue.fadeSec === 0}
+                    onChange={(e) => patchCue(selectedCue.id, { transition: e.target.value as CueTransition })}
+                    className={fieldClass}
+                  >
+                    {CUE_TRANSITIONS.map((t) => (
+                      <option key={t} value={t}>
+                        {CUE_TRANSITION_LABELS[t]}
+                      </option>
+                    ))}
+                  </select>
                   <button
                     type="button"
                     onClick={() => removeCue(selectedCue.id)}

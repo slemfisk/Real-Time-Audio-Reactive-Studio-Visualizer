@@ -6,6 +6,7 @@ import { studioAudioEngine } from '../audio/audioEngine';
 import { RotaryKnob } from './RotaryKnob';
 import { ColorGradeControls, OverlayBrandingSection } from './GradeOverlayControls';
 import { DspCrossoversPanel } from './DspCrossoversPanel';
+import { CameraOpticsPanel } from './CameraOpticsPanel';
 import { StemSidechainPanel, useMissingStemSlots } from './StemSidechainPanel';
 import { STEM_SLOT_BY_SOURCE, STEM_SLOT_LABELS, isStemSource } from '../audio/stemSidechain';
 import { useAutomatedMacro, useLiveMidiVersion } from './useAutomatedMacro';
@@ -117,6 +118,8 @@ export const RightStudioDrawer: React.FC = () => {
     ...floatParams.map((p) => ({ key: p.key, label: p.label })),
     { key: 'uBloomIntensity', label: 'Bloom Intensity' },
     { key: 'uChromaticAberration', label: 'Chromatic Aberration' },
+    { key: 'uCameraShake', label: 'Camera Shake' },
+    { key: 'uVignette', label: 'Vignette' },
   ];
 
   const handleResetSceneDefaults = () => {
@@ -545,16 +548,6 @@ export const RightStudioDrawer: React.FC = () => {
                 onChange={(next) => setPostProcess({ bloomThreshold: next })}
               />
               <RotaryKnob
-                label="Beat Optics CA"
-                value={postProcess.chromaticAberration}
-                min={0}
-                max={1}
-                step={0.02}
-                defaultValue={0.2}
-                accent="cyan"
-                onChange={(next) => setPostProcess({ chromaticAberration: next })}
-              />
-              <RotaryKnob
                 label="Analog Grain"
                 value={postProcess.grainAmount}
                 min={0}
@@ -566,6 +559,8 @@ export const RightStudioDrawer: React.FC = () => {
                 onChange={(next) => setPostProcess({ grainAmount: next })}
               />
             </div>
+
+            <CameraOpticsPanel />
 
             <div className="border-t border-white/8 pt-4">
               <div className="flex items-start justify-between gap-3">

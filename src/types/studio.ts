@@ -97,8 +97,18 @@ export interface OverlayConfig {
 }
 
 /** Timeline macros that keyframe lanes can automate. */
-export type TimelineMacroId = 'reactivityGain' | 'bloomIntensity' | 'geometryScale' | 'colorGradeIntensity';
+export type TimelineMacroId =
+  | 'reactivityGain'
+  | 'bloomIntensity'
+  | 'geometryScale'
+  | 'colorGradeIntensity'
+  | 'chromaticAberration'
+  | 'cameraShake'
+  | 'vignette';
 export type TimelineCurve = 'linear' | 'smooth';
+
+/** How a scene cue blends from the outgoing scene into the incoming one. */
+export type CueTransition = 'crossfade' | 'flash-bloom' | 'glitch-tear';
 
 /** Switches the scene on a bar line (bar 1 = the grid's first downbeat). */
 export interface SceneCue {
@@ -108,6 +118,8 @@ export interface SceneCue {
   sceneId: ShaderSceneId;
   /** Crossfade from the previous scene, starting on the downbeat: 0 = hard cut .. 2 s. */
   fadeSec: number;
+  /** Blend style during the fade; missing in patches from before Milestone 8 (= crossfade). */
+  transition: CueTransition;
 }
 
 export interface MacroKeyframe {
@@ -134,6 +146,17 @@ export interface TimelineConfig {
   lanes: MacroLane[];
 }
 
+/** Beat-locked camera moves (cameraRig.ts). */
+export type CameraMode = 'static' | 'slow-orbit' | 'dolly-push' | 'handheld-drift' | 'drop-whip';
+
+export interface CameraConfig {
+  mode: CameraMode;
+  /** Size of the mode's motion, 0..1. */
+  intensity: number;
+  /** Camera shake (uCameraShake), 0..1; adds to any mode, static included. */
+  shake: number;
+}
+
 /** Post-process settings as stored in presets; grade and overlay are missing from older patches. */
 export interface StoredPostProcessConfig {
   bloomIntensity: number;
@@ -147,6 +170,9 @@ export interface StoredPostProcessConfig {
   overlay?: OverlayConfig;
   /** Kept in the post_process jsonb with the grade and overlay, so it needs no migration. */
   timeline?: TimelineConfig;
+  /** Camera rig and lens vignette (Milestone 8); missing from older patches. */
+  camera?: CameraConfig;
+  vignette?: number;
 }
 
 /** Complete post-process settings, as the store and renderers use them. */
@@ -156,6 +182,9 @@ export interface PostProcessConfig extends StoredPostProcessConfig {
   gradeIntensity: number;
   overlay: OverlayConfig;
   timeline: TimelineConfig;
+  camera: CameraConfig;
+  /** Lens vignette (uVignette), 0..1, on top of the fixed studio vignette. */
+  vignette: number;
 }
 
 export interface ShaderParameterDef {

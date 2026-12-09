@@ -275,6 +275,9 @@ function StudioWorkspace() {
       liveTimelineState.active = timelineLive;
       liveTimelineState.frame = timelineLive ? timelineFrame : null;
       renderer.setTimelineFrame(timelineLive ? timelineFrame : null);
+      // Camera rig: the same stem clock and grid as the timeline (no allocation: the grid object
+      // is rebuilt only when the stem grid changes)
+      renderer.setCameraClock(audioEl ? audioEl.currentTime : elapsedSec, timelineGrid);
 
       // A freshly loaded preset starts from a clean feedback history (no ghost of the old look)
       if (state.presetLoadSerial !== lastPresetLoadSerial) {

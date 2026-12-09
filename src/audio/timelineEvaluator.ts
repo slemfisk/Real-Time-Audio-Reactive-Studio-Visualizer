@@ -1,4 +1,4 @@
-import { TIMELINE_MACRO_IDS } from '../shared/timeline';
+import { CUE_TRANSITIONS, TIMELINE_MACRO_IDS } from '../shared/timeline';
 import type { ShaderSceneModule, TimelineConfig } from '../types/studio';
 
 /** The part of a beat grid the timeline needs: bar n starts at downbeatSec + (n - 1) * barSec. */
@@ -12,6 +12,9 @@ const MACRO_REACTIVITY = 0;
 const MACRO_BLOOM = 1;
 const MACRO_GEOMETRY = 2;
 const MACRO_GRADE = 3;
+const MACRO_CHROMATIC = 4;
+const MACRO_SHAKE = 5;
+const MACRO_VIGNETTE = 6;
 
 interface CompiledLane {
   count: number;
@@ -34,6 +37,8 @@ export interface CompiledTimeline {
   cueTimes: Float64Array;
   /** Effective fade: the cue's fade, capped so it ends before the next cue starts. */
   cueFades: Float64Array;
+  /** Transition style per cue (CUE_TRANSITIONS index). */
+  cueStyles: Uint8Array;
   cueScenes: ShaderSceneModule[];
   /** Scene shown before cue k starts (the outgoing scene of its crossfade). */
   cuePrevScenes: ShaderSceneModule[];
@@ -48,12 +53,19 @@ export interface TimelineFrame {
   sceneB: ShaderSceneModule | null;
   /** Weight of sceneB, 0..1 (smoothstep of the fade progress). */
   mix: number;
+  /** Linear fade progress 0..1 (0 outside a fade). */
+  progress: number;
+  /** Transition style of the running fade: CUE_TRANSITIONS index (0 = crossfade). */
+  transition: number;
   /** Multipliers: 1 = as patched. */
   reactivityGain: number;
   geometryScale: number;
   /** Absolute overrides; NaN = no lane, use the patch value. */
   bloomIntensity: number;
   gradeIntensity: number;
+  chromaticAberration: number;
+  cameraShake: number;
+  vignette: number;
   /** 1-based bar under the playhead (fractional), for readouts. */
   bar: number;
 }
@@ -63,10 +75,15 @@ export function createTimelineFrame(baseScene: ShaderSceneModule): TimelineFrame
     sceneA: baseScene,
     sceneB: null,
     mix: 0,
+    progress: 0,
+    transition: 0,
     reactivityGain: 1,
     geometryScale: 1,
     bloomIntensity: NaN,
     gradeIntensity: NaN,
+    chromaticAberration: NaN,
+    cameraShake: NaN,
+    vignette: NaN,
     bar: 1,
   };
 }
@@ -95,6 +112,7 @@ export function compileTimeline(
   const cueScenes: ShaderSceneModule[] = [];
   const cuePrevScenes: ShaderSceneModule[] = [];
   const rawFades: number[] = [];
+  const styles: number[] = [];
   const lanes: CompiledLane[] = [];
   for (let m = 0; m < MACRO_COUNT; m++) {
     lanes.push({ count: 0, times: new Float64Array(0), values: new Float64Array(0), smooth: new Uint8Array(0) });
@@ -110,6 +128,7 @@ export function compileTimeline(
       cueScenes.push(scene);
       cuePrevScenes.push(current);
       rawFades.push(cue.fadeSec);
+      styles.push(Math.max(0, CUE_TRANSITIONS.indexOf(cue.transition)));
       current = scene;
     }
     for (const lane of timeline.lanes) {
@@ -147,6 +166,7 @@ export function compileTimeline(
     cueCount,
     cueTimes: Float64Array.from(cueTimes),
     cueFades,
+    cueStyles: Uint8Array.from(styles),
     cueScenes,
     cuePrevScenes,
     lanes,
@@ -190,10 +210,15 @@ export function evaluateTimelineAtTime(
   out.sceneA = timeline.baseScene;
   out.sceneB = null;
   out.mix = 0;
+  out.progress = 0;
+  out.transition = 0;
   out.reactivityGain = 1;
   out.geometryScale = 1;
   out.bloomIntensity = NaN;
   out.gradeIntensity = NaN;
+  out.chromaticAberration = NaN;
+  out.cameraShake = NaN;
+  out.vignette = NaN;
   out.bar = grid ? secondsToBar(timeSec, grid) : 1;
   if (!timeline.active) return out;
 
@@ -219,6 +244,8 @@ export function evaluateTimelineAtTime(
       out.sceneA = timeline.cuePrevScenes[k];
       out.sceneB = timeline.cueScenes[k];
       out.mix = x * x * (3 - 2 * x);
+      out.progress = x;
+      out.transition = timeline.cueStyles[k];
     } else {
       out.sceneA = timeline.cueScenes[k];
     }
@@ -231,6 +258,9 @@ export function evaluateTimelineAtTime(
   if (geom === geom) out.geometryScale = geom;
   out.bloomIntensity = evaluateLane(lanes[MACRO_BLOOM], timeSec);
   out.gradeIntensity = evaluateLane(lanes[MACRO_GRADE], timeSec);
+  out.chromaticAberration = evaluateLane(lanes[MACRO_CHROMATIC], timeSec);
+  out.cameraShake = evaluateLane(lanes[MACRO_SHAKE], timeSec);
+  out.vignette = evaluateLane(lanes[MACRO_VIGNETTE], timeSec);
   return out;
 }
 
