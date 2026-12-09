@@ -460,6 +460,36 @@ uniform float uStrobeLimiter;
 // Color grade preset (index into COLOR_GRADE_IDS; 0 = none) and its blend amount 0..1
 uniform int uColorGrade;
 uniform float uGradeIntensity;
+// Camera rig (cameraRig.ts): offset (frame heights), total zoom incl. overscan, roll (radians).
+// uCameraActive = 0 samples the frame untouched, exactly as before the rig existed.
+uniform float uCameraActive;
+uniform vec4 uCamera;
+// Shake motion over the last 1/60 s (frame heights): a short directional blur, scaled by uCameraShake
+uniform vec2 uCameraBlur;
+uniform float uCameraShake;
+// Lens vignette 0..1, on top of the fixed studio vignette
+uniform float uVignette;
+
+// Output UV -> source UV through the camera. The overscan zoom keeps the result inside [0, 1].
+vec2 cameraUv(vec2 uv, float aspect) {
+  vec2 result = uv;
+  if (uCameraActive > 0.5) {
+    vec2 p = (uv - 0.5) * vec2(aspect, 1.0);
+    float c = cos(uCamera.w);
+    float s = sin(uCamera.w);
+    p = vec2(c * p.x - s * p.y, s * p.x + c * p.y) / uCamera.z + uCamera.xy;
+    result = p / vec2(aspect, 1.0) + 0.5;
+  }
+  return result;
+}
+
+vec3 sampleSceneCA(vec2 uv, vec2 caVec) {
+  vec3 s;
+  s.r = texture(uSceneTex, clamp(uv + caVec, 0.001, 0.999)).r;
+  s.g = texture(uSceneTex, uv).g;
+  s.b = texture(uSceneTex, clamp(uv - caVec, 0.001, 0.999)).b;
+  return s;
+}
 
 float gradeLuma(vec3 c) {
   return dot(c, vec3(0.2126, 0.7152, 0.0722));
@@ -557,12 +587,20 @@ void main() {
   float caOffset = uChromaticAberration * (0.004 + uBeatPulse * 0.009) * radial * 2.2;
   vec2 caVec = centered * caOffset;
 
+  float aspect = uResolution.x / max(uResolution.y, 1.0);
+  vec2 uv = cameraUv(vUv, aspect);
   vec3 scene;
-  scene.r = texture(uSceneTex, clamp(vUv + caVec, 0.001, 0.999)).r;
-  scene.g = texture(uSceneTex, vUv).g;
-  scene.b = texture(uSceneTex, clamp(vUv - caVec, 0.001, 0.999)).b;
-
-  vec3 bloom = texture(uBloomTex, vUv).rgb;
+  vec3 bloom;
+  vec2 blur = uCameraBlur * uCameraShake / vec2(aspect, 1.0);
+  if (uCameraActive > 0.5 && dot(blur, blur) > 1e-12) {
+    // Four taps across the last frame's shake motion (inside the overscan margin)
+    scene = 0.25 * (sampleSceneCA(uv - 1.5 * blur, caVec) + sampleSceneCA(uv - 0.5 * blur, caVec)
+      + sampleSceneCA(uv + 0.5 * blur, caVec) + sampleSceneCA(uv + 1.5 * blur, caVec));
+    bloom = 0.5 * (texture(uBloomTex, uv - 0.75 * blur).rgb + texture(uBloomTex, uv + 0.75 * blur).rgb);
+  } else {
+    scene = sampleSceneCA(uv, caVec);
+    bloom = texture(uBloomTex, uv).rgb;
+  }
   vec3 hdr = scene + bloom * uBloomIntensity;
 
   // Accessibility Strobe Limiter: compress harsh peak luminance spikes
@@ -577,8 +615,11 @@ void main() {
   // Gamma 2.2 sRGB curve
   mapped = pow(mapped, vec3(1.0 / 2.2));
 
-  // Studio vignette
+  // Studio vignette, then the adjustable lens vignette (falls off towards the frame corners)
   mapped *= 1.0 - radial * 0.28;
+  if (uVignette > 0.0) {
+    mapped *= 1.0 - clamp(uVignette, 0.0, 1.0) * 0.85 * smoothstep(0.06, 1.0, radial * 2.0);
+  }
 
   // Color grade: after bloom, tone mapping and vignette; before grain, so the dither is never
   // stretched by the grade's contrast. The branding overlay is drawn after this pass, ungraded.
@@ -612,6 +653,71 @@ void main() {
   vec3 mainColor = texture(uMainTex, vUv).rgb;
   vec3 leadColor = texture(uLeadTex, vUv).rgb;
   fragColor = vec4(mix(mainColor, leadColor, uMix), 1.0);
+}
+`;
+
+/**
+ * Timeline scene transition (before bloom, so both scenes share one bloom and grade).
+ * uStyle: 0 crossfade, 1 flash-bloom (an HDR flash peaking mid-fade, which the bloom then
+ * flares), 2 glitch-tear (scanline bands switch scenes in a hashed order and tear sideways).
+ * Everything is a function of the fade progress, so live and offline frames match.
+ */
+export const TIMELINE_TRANSITION_FRAGMENT = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform sampler2D uMainTex;
+uniform sampler2D uLeadTex;
+uniform float uMix;
+uniform float uProgress;
+uniform int uStyle;
+uniform float uFlash;
+
+// Integer hash (no sin): identical on every GPU
+float hash1(float n) {
+  uint x = uint(max(n, 0.0)) * 747796405u + 2891336453u;
+  x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
+  x = (x >> 22u) ^ x;
+  return float(x) / 4294967295.0;
+}
+
+void main() {
+  vec3 color;
+  if (uStyle == 1) {
+    // Hold the outgoing scene, cut under the flash, then hold the incoming one
+    float w = smoothstep(0.38, 0.62, uProgress);
+    color = mix(texture(uMainTex, vUv).rgb, texture(uLeadTex, vUv).rgb, w);
+    // Highlight-led flare: brights push into bloom, blacks only lift slightly (no flat white frame)
+    float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
+    color = color * (1.0 + 1.6 * uFlash) + vec3(1.0, 0.96, 0.9) * uFlash * (0.12 + 0.6 * luma);
+  } else if (uStyle == 2) {
+    const float ROWS = 28.0;
+    float band = floor(vUv.y * ROWS);
+    // Re-roll the band layout 14 times over the fade
+    float step = floor(uProgress * 14.0);
+    float order = hash1(band * 131.0 + 7.0);
+    float jitter = hash1(band * 17.0 + step * 389.0 + 3.0);
+    bool incoming = order < uMix;
+    float tear = (jitter - 0.5) * 0.14 * sin(3.14159265 * uProgress);
+    float split = 0.006 * sin(3.14159265 * uProgress);
+    vec2 uvA = vec2(vUv.x + tear, vUv.y);
+    vec2 uvB = vec2(vUv.x - 0.6 * tear, vUv.y);
+    vec2 suv = incoming ? uvB : uvA;
+    suv.x = clamp(suv.x, 0.001, 0.999);
+    if (incoming) {
+      color = vec3(texture(uLeadTex, vec2(clamp(suv.x + split, 0.001, 0.999), suv.y)).r,
+                   texture(uLeadTex, suv).g,
+                   texture(uLeadTex, vec2(clamp(suv.x - split, 0.001, 0.999), suv.y)).b);
+    } else {
+      color = vec3(texture(uMainTex, vec2(clamp(suv.x + split, 0.001, 0.999), suv.y)).r,
+                   texture(uMainTex, suv).g,
+                   texture(uMainTex, vec2(clamp(suv.x - split, 0.001, 0.999), suv.y)).b);
+    }
+  } else {
+    color = mix(texture(uMainTex, vUv).rgb, texture(uLeadTex, vUv).rgb, uMix);
+  }
+  fragColor = vec4(color, 1.0);
 }
 `;
 

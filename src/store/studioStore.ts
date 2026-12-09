@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import type { OfflineRenderPresetId } from '../export/offlineVideoRenderer';
 
-import { normalizeOverlay, normalizePostProcess } from '../shared/postFx';
+import { normalizeCamera, normalizeOverlay, normalizePostProcess } from '../shared/postFx';
 import { normalizeDspConfig } from '../shared/dspConfig';
 import { normalizeTimeline } from '../shared/timeline';
 import { isShaderSceneId, type ShaderSceneId } from '../shared/sceneRegistry';
@@ -14,6 +14,7 @@ import {
   parseMidiTarget,
 } from '../midi/liveMidiMacros';
 import type {
+  CameraConfig,
   ColorGradeId,
   DspConfig,
   MidiBinding,
@@ -510,6 +511,10 @@ interface StudioStoreState {
   resetUniformToDefault: (key: string) => void;
   setDspConfig: (patch: Partial<DspConfig>) => void;
   setPostProcess: (patch: Partial<PostProcessConfig>) => void;
+  /** Camera rig settings (normalized). Does nothing while an offline render runs. */
+  setCamera: (patch: Partial<CameraConfig>) => void;
+  /** Lens optics: chromatic aberration and vignette, 0..1. Does nothing while an offline render runs. */
+  setOptics: (patch: { chromaticAberration?: number; vignette?: number }) => void;
   // Grade, overlay and logo setters do nothing while an offline render runs
   setColorGrade: (grade: ColorGradeId) => void;
   setGradeIntensity: (intensity: number) => void;
@@ -527,7 +532,7 @@ interface StudioStoreState {
    * Loads a patch in one store update. Returns false, after an error toast, if its scene is not
    * registered (patches from the database or a shared link are only typed, not checked, until
    * they reach here), and returns false without changes while an offline render runs.
-   * keepSession keeps the session's overlay text, timeline and Safe Mode (strobe limiter), for
+   * keepSession keeps the session's overlay text, timeline, camera move and Safe Mode (strobe limiter), for
    * looks such as the factory library that carry no branding or arrangement of their own.
    */
   loadPreset: (preset: StudioPreset, options?: { keepSession?: boolean }) => boolean;
@@ -633,6 +638,26 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
 
   setPostProcess: (patch) => {
     set((s) => ({ postProcess: { ...s.postProcess, ...patch } }));
+    persistWorkspace(get());
+  },
+
+  setCamera: (patch) => {
+    if (get().offlineRenderActive) return;
+    set((s) => ({ postProcess: { ...s.postProcess, camera: normalizeCamera({ ...s.postProcess.camera, ...patch }) } }));
+    persistWorkspace(get());
+  },
+
+  setOptics: (patch) => {
+    if (get().offlineRenderActive) return;
+    const clamp01 = (v: number | undefined, fallback: number) =>
+      typeof v === 'number' && Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : fallback;
+    set((s) => ({
+      postProcess: {
+        ...s.postProcess,
+        chromaticAberration: clamp01(patch.chromaticAberration, s.postProcess.chromaticAberration),
+        vignette: clamp01(patch.vignette, s.postProcess.vignette),
+      },
+    }));
     persistWorkspace(get());
   },
 
@@ -759,6 +784,8 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
           ...preset.postProcess,
           overlay: current.overlay,
           timeline: current.timeline,
+          // The camera move is arrangement, like the timeline: a factory look keeps it
+          camera: current.camera,
           strobeLimiter: current.strobeLimiter,
         }
       : preset.postProcess;

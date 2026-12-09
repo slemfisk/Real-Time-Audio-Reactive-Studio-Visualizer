@@ -25,6 +25,12 @@ function readTimeline(macro: TimelineMacroId): number {
       return frame.bloomIntensity;
     case 'colorGradeIntensity':
       return frame.gradeIntensity;
+    case 'chromaticAberration':
+      return frame.chromaticAberration;
+    case 'cameraShake':
+      return frame.cameraShake;
+    case 'vignette':
+      return frame.vignette;
   }
 }
 

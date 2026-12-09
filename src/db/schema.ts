@@ -9,7 +9,7 @@ import {
   timestamp,
 } from 'drizzle-orm/pg-core';
 import type { ShaderSceneId } from '../shared/sceneRegistry';
-import type { ColorGradeId, OverlayAnchor, TimelineConfig } from '../types/studio';
+import type { CameraConfig, ColorGradeId, OverlayAnchor, TimelineConfig } from '../types/studio';
 
 export interface DspConfigRecord {
   fftSize: 1024 | 2048 | 4096;
@@ -77,6 +77,9 @@ export interface PostProcessConfigRecord {
   overlay?: OverlayConfigRecord;
   /** Scene cues and macro keyframes (bar numbers only); missing from older rows. */
   timeline?: TimelineConfig;
+  /** Camera rig and lens vignette (Milestone 8); missing from older rows. */
+  camera?: CameraConfig;
+  vignette?: number;
 }
 
 export const users = pgTable('users', {

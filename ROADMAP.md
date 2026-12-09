@@ -76,5 +76,10 @@ Vektor DSP is a real-time WebGL2 audio-reactive studio visualizer with determini
 
 ---
 
-## Milestone 8 — Reactive Camera Rig & Post-FX Optics
-*Scope to be defined.*
+## Milestone 8 — Reactive Camera Rig & Post-FX Optics (`feat/v3-camera-optics` · Implemented)
+*Beat-locked camera moves and lens optics that are identical in the live preview and the offline 60 fps MP4.*
+- [x] **Deterministic Camera Rig:** Pure, allocation-free `evaluateCameraRig(timeSec, beatGrid, config, modSignals, outState)` with `static` (exact v1/v2 framing), `slow-orbit`, `dolly-push`, `handheld-drift` and `drop-whip` modes, plus an intensity control; no `Math.random()`.
+- [x] **Dynamic Overscan:** Exact corner-bound zoom so roll, offsets, shake and shake blur never expose an edge in 16:9, 9:16 or 1:1.
+- [x] **Composite Optics:** `uChromaticAberration`, `uCameraShake` and `uVignette` (0–1) applied after bloom and before the grade and HUD, available as Patch Matrix targets and Timeline macro lanes. Safe Mode halves shake.
+- [x] **Cue Transitions:** Per-cue `crossfade`, `flash-bloom` and `glitch-tear` transition styles in the Scene Timeline.
+- [x] **Camera & Optics Panel:** Collapsible section in the Grading tab, locked during offline renders; camera mode, intensity, optics and transition styles persist in the store, Zod and `/p/:slug`.

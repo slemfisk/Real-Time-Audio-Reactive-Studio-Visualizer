@@ -9,8 +9,10 @@ import {
   OVERLAY_SCALE_MIN,
   OVERLAY_TEXT_MAX_LENGTH,
 } from './postFx';
+import { CAMERA_MODES } from '../webgl/cameraRig';
 import {
   CUE_FADE_MAX_SEC,
+  CUE_TRANSITIONS,
   KEYFRAME_BAR_STEP,
   TIMELINE_MACRO_IDS,
   TIMELINE_MAX_BAR,
@@ -96,6 +98,8 @@ const SceneCueSchema = z.object({
   bar: z.number().int().min(1).max(TIMELINE_MAX_BAR),
   sceneId: z.enum(SHADER_SCENE_IDS),
   fadeSec: z.number().min(0).max(CUE_FADE_MAX_SEC),
+  // Optional so clients from before transition styles can still save
+  transition: z.enum(CUE_TRANSITIONS).optional().default('crossfade'),
 });
 
 const MacroKeyframeSchema = z.object({
@@ -137,6 +141,14 @@ export const PostProcessSchema = z.object({
   gradeIntensity: z.number().min(0).max(1).optional().default(1),
   overlay: OverlayConfigSchema.optional(),
   timeline: TimelineSchema.optional(),
+  camera: z
+    .object({
+      mode: z.enum(CAMERA_MODES),
+      intensity: z.number().min(0).max(1),
+      shake: z.number().min(0).max(1),
+    })
+    .optional(),
+  vignette: z.number().min(0).max(1).optional(),
 });
 
 export const UniformValueSchema = z.union([

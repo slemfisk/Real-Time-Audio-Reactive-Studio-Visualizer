@@ -619,6 +619,8 @@ interface ClipPlan {
     main: TimelineFrame;
     lead: TimelineFrame;
   } | null;
+  /** Beat grid of the camera rig (null = its 120 BPM fallback, as live without a grid). */
+  cameraGrid: TimelineGrid | null;
 }
 
 interface EncodePassContext {
@@ -782,7 +784,10 @@ async function runEncodePass(ctx: EncodePassContext): Promise<OfflineRenderOutpu
     let audioCursor = 0;
     // Timeline state for the next renderOfflineFrame call, at that frame's stem time (uTime)
     const tl = plan.timeline;
+    const cameraGrid = plan.cameraGrid;
     const applyTimeline = (frame: TimelineFrame | null, timeSec: number): void => {
+      // The camera rig runs at every rendered frame's stem time, like the live preview
+      renderer.setCameraClock(timeSec, cameraGrid);
       if (!tl || !frame) return;
       evaluateTimelineAtTime(timeSec, tl.compiled, tl.grid, frame);
       renderer.setTimelineFrame(frame);
@@ -1166,6 +1171,10 @@ export async function renderOfflineVideo(
     startSec,
     hudBpm: clip.bpm,
     timeline: null,
+    cameraGrid:
+      clip.bpm !== null && clip.bpm > 0 && typeof clip.downbeatSec === 'number'
+        ? { bpm: clip.bpm, downbeatSec: clip.downbeatSec }
+        : null,
   };
   // Bars resolve on the same grid the UI shows; cues before / after the trim still decide which
   // scene is on screen (and fading) at every rendered frame, the pre-roll included

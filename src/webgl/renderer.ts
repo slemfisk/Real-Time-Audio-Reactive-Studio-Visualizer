@@ -11,6 +11,14 @@ import type { LiveMacroLayer } from '../midi/liveMidiMacros';
 import { COLOR_GRADE_INDEX } from '../shared/postFx';
 import { OverlayCompositor } from './overlayCompositor';
 import {
+  clampedCameraOffset,
+  computeOverscanZoom,
+  createCameraState,
+  evaluateCameraRig,
+  type CameraGrid,
+  type CameraModSignals,
+} from './cameraRig';
+import {
   BLOOM_DOWNSAMPLE_FRAGMENT,
   BLOOM_UPSAMPLE_FRAGMENT,
   COMPOSITE_GRADING_FRAGMENT,
@@ -18,6 +26,7 @@ import {
   LOOP_BLEND_FRAGMENT,
   OVERLAY_FRAGMENT,
   SHADER_SCENES,
+  TIMELINE_TRANSITION_FRAGMENT,
 } from './shaders';
 
 interface FboTarget {
@@ -82,6 +91,12 @@ const MACRO_REACTIVITY_INDEX = 0;
 const MACRO_BLOOM_INDEX = 1;
 const MACRO_GEOMETRY_INDEX = 2;
 const MACRO_GRADE_INDEX = 3;
+const MACRO_CHROMATIC_INDEX = 4;
+const MACRO_SHAKE_INDEX = 5;
+const MACRO_VIGNETTE_INDEX = 6;
+/** Flash-bloom transition: peak HDR flash, and its cap under Safe Mode (strobe limiter). */
+const TRANSITION_FLASH_PEAK = 0.9;
+const TRANSITION_FLASH_SAFE = 0.3;
 const GUIDE_LINE_RGB = [0.2, 0.21, 0.24] as const;
 
 export class StudioWebGLRenderer {
@@ -104,6 +119,8 @@ export class StudioWebGLRenderer {
   private bloomUpProgram: CompiledSceneProgram | null = null;
   private compositeProgram: CompiledSceneProgram | null = null;
   private loopBlendProgram: CompiledSceneProgram | null = null;
+  /** Timeline scene transitions: crossfade, flash-bloom, glitch-tear. */
+  private transitionProgram: CompiledSceneProgram | null = null;
   private overlayProgram: CompiledSceneProgram | null = null;
   /** Title / artist / HUD / logo layer: one offscreen canvas and one texture, reused. */
   private readonly overlayCompositor = new OverlayCompositor();
@@ -132,6 +149,13 @@ export class StudioWebGLRenderer {
   private fboSceneMix: FboTarget | null = null;
   /** Timeline state for the next frame(s); null renders the patch as is. */
   private timelineFrame: TimelineFrame | null = null;
+  /** Camera rig clock: the stem time of the next frame(s) and its beat grid (null = 120 BPM). */
+  private cameraTimeSec: number = 0;
+  private cameraGrid: CameraGrid | null = null;
+  private readonly cameraState = createCameraState();
+  private readonly cameraSignals: CameraModSignals = { beatPulse: 0, transient: 0, shake: 0 };
+  /** HDR flash of the running flash-bloom transition (0 otherwise), also added to the bloom. */
+  private transitionFlash: number = 0;
   /** Live performance layer (MIDI). Read by live frames only: never during an offline session. */
   private liveMacros: LiveMacroLayer | null = null;
 
@@ -180,6 +204,8 @@ export class StudioWebGLRenderer {
     uFeedbackMix: 0,
     uBloomIntensity: 0,
     uChromaticAberration: 0,
+    uCameraShake: 0,
+    uVignette: 0,
   };
 
   constructor(canvas: HTMLCanvasElement) {
@@ -214,6 +240,7 @@ export class StudioWebGLRenderer {
       this.bloomUpProgram = null;
       this.compositeProgram = null;
       this.loopBlendProgram = null;
+      this.transitionProgram = null;
       this.overlayProgram = null;
       this.overlayCompositor.onContextLost();
       this.loopBlend = null;
@@ -471,8 +498,22 @@ export class StudioWebGLRenderer {
         'uStrobeLimiter',
         'uColorGrade',
         'uGradeIntensity',
+        'uCameraActive',
+        'uCamera',
+        'uCameraBlur',
+        'uCameraShake',
+        'uVignette',
       ]
     );
+    if (this.transitionProgram) gl.deleteProgram(this.transitionProgram.program);
+    this.transitionProgram = this.compileProgram(FULLSCREEN_VERTEX_SHADER, TIMELINE_TRANSITION_FRAGMENT, [
+      'uMainTex',
+      'uLeadTex',
+      'uMix',
+      'uProgress',
+      'uStyle',
+      'uFlash',
+    ]);
     this.loopBlendProgram = this.compileProgram(FULLSCREEN_VERTEX_SHADER, LOOP_BLEND_FRAGMENT, [
       'uMainTex',
       'uLeadTex',
@@ -775,6 +816,15 @@ export class StudioWebGLRenderer {
    * reactivity / geometry, overrides for bloom, grade and route depths. Ignored while an offline
    * session runs, so exports always render the patch itself.
    */
+  /**
+   * Stem time and beat grid the camera rig evaluates the next frame(s) at. Live: the Master's
+   * playhead (or the wall clock without a stem); offline: each frame's startSec + i / 60.
+   */
+  public setCameraClock(timeSec: number, grid: CameraGrid | null): void {
+    this.cameraTimeSec = timeSec;
+    this.cameraGrid = grid;
+  }
+
   public setLiveMacros(layer: LiveMacroLayer | null): void {
     this.liveMacros = layer;
   }
@@ -1359,6 +1409,7 @@ export class StudioWebGLRenderer {
   ): boolean {
     const gl = this.gl;
     if (!gl) return false;
+    this.transitionFlash = 0;
 
     this.ensureFramebuffers(renderW, renderH);
     // Timeline: the scene(s) to draw this frame. During a crossfade sceneA is the outgoing
@@ -1381,7 +1432,7 @@ export class StudioWebGLRenderer {
     }
     let sceneB = tl && tl.sceneB && tl.mix > 0 ? tl.sceneB : null;
     const sceneProgB = sceneB ? this.ensureSceneCompiled(sceneB) : null;
-    if (!sceneProgB || !this.loopBlendProgram) sceneB = null;
+    if (!sceneProgB || !this.transitionProgram) sceneB = null;
     if (!this.syncFeedbackSlots(sceneA.id, sceneB ? sceneB.id : null)) sceneB = null;
 
     // Pass 1: Upload 1024x2 Audio Texture + std140 StudioAudioUBO
@@ -1440,7 +1491,7 @@ export class StudioWebGLRenderer {
       }
       // Crossfade before bloom, so the two scenes share one bloom and grade
       const mixTarget = this.fboSceneMix!;
-      const blend = this.loopBlendProgram!;
+      const blend = this.transitionProgram!;
       gl.bindFramebuffer(gl.FRAMEBUFFER, mixTarget.fbo);
       gl.viewport(0, 0, mixTarget.width, mixTarget.height);
       gl.useProgram(blend.program);
@@ -1452,6 +1503,18 @@ export class StudioWebGLRenderer {
       gl.uniform1i(blend.uniformLocations.get('uLeadTex') ?? null, 1);
       const w = tl!.mix;
       gl.uniform1f(blend.uniformLocations.get('uMix') ?? null, w < 0 ? 0 : w > 1 ? 1 : w);
+      const progress = tl!.progress;
+      const style = tl!.transition;
+      gl.uniform1f(blend.uniformLocations.get('uProgress') ?? null, progress);
+      gl.uniform1i(blend.uniformLocations.get('uStyle') ?? null, style);
+      // Flash-bloom: a flash that peaks at mid-fade; Safe Mode keeps it gentle
+      if (style === 1) {
+        // Sharp mid-fade peak (tri^6: most of the flash sits in the middle ~30% of the fade)
+        const tri = 1 - Math.abs(2 * progress - 1);
+        const tri3 = tri * tri * tri;
+        this.transitionFlash = tri3 * tri3 * (postProcess.strobeLimiter ? TRANSITION_FLASH_SAFE : TRANSITION_FLASH_PEAK);
+      }
+      gl.uniform1f(blend.uniformLocations.get('uFlash') ?? null, this.transitionFlash);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       sceneOut = mixTarget;
     } else {
@@ -1558,7 +1621,7 @@ export class StudioWebGLRenderer {
     gl.uniform1f(this.compositeProgram.uniformLocations.get('uTime') ?? null, telemetry.uTime);
     gl.uniform1f(
       this.compositeProgram.uniformLocations.get('uBloomIntensity') ?? null,
-      Math.max(0, Math.min(2.2, this.evaluatedScalars['uBloomIntensity']))
+      Math.max(0, Math.min(2.2, this.evaluatedScalars['uBloomIntensity'] + 0.5 * this.transitionFlash))
     );
     gl.uniform1f(
       this.compositeProgram.uniformLocations.get('uChromaticAberration') ?? null,
@@ -1584,6 +1647,32 @@ export class StudioWebGLRenderer {
       this.compositeProgram.uniformLocations.get('uGradeIntensity') ?? null,
       this.resolveGradeIntensity(tl, postProcess)
     );
+
+    // Camera rig: evaluated at this frame's stem time, then zoomed just enough that no roll,
+    // offset or shake ever shows past the frame edge
+    const shakeRaw = this.evaluatedScalars['uCameraShake'];
+    const shake = (shakeRaw < 0 ? 0 : shakeRaw > 1 ? 1 : shakeRaw) * (postProcess.strobeLimiter ? 0.5 : 1);
+    const signals = this.cameraSignals;
+    signals.beatPulse = postProcess.strobeLimiter ? Math.min(0.45, telemetry.uBeatPulse) : telemetry.uBeatPulse;
+    signals.transient = telemetry.uTransient;
+    signals.shake = shake;
+    const cam = evaluateCameraRig(this.cameraTimeSec, this.cameraGrid, postProcess.camera, signals, this.cameraState);
+    const cu = this.compositeProgram.uniformLocations;
+    gl.uniform1f(cu.get('uCameraActive') ?? null, cam.active ? 1 : 0);
+    if (cam.active) {
+      const aspect = renderW / Math.max(1, renderH);
+      gl.uniform4f(
+        cu.get('uCamera') ?? null,
+        clampedCameraOffset(cam, aspect, 0),
+        clampedCameraOffset(cam, aspect, 1),
+        computeOverscanZoom(cam, aspect),
+        cam.roll
+      );
+      gl.uniform2f(cu.get('uCameraBlur') ?? null, cam.blurX, cam.blurY);
+    }
+    gl.uniform1f(cu.get('uCameraShake') ?? null, shake > 0 ? 1 : 0);
+    const vig = this.evaluatedScalars['uVignette'];
+    gl.uniform1f(cu.get('uVignette') ?? null, vig < 0 ? 0 : vig > 1 ? 1 : vig);
 
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.bindVertexArray(null);
@@ -1630,7 +1719,28 @@ export class StudioWebGLRenderer {
         : tl && tl.bloomIntensity === tl.bloomIntensity
         ? tl.bloomIntensity
         : postProcess.bloomIntensity;
-    scalars['uChromaticAberration'] = postProcess.chromaticAberration;
+    // Optics: MIDI, else a timeline lane, else the patch value; routes add on top below
+    const midiCa = lm ? lm.macro(MACRO_CHROMATIC_INDEX) : NaN;
+    scalars['uChromaticAberration'] =
+      midiCa === midiCa
+        ? midiCa
+        : tl && tl.chromaticAberration === tl.chromaticAberration
+        ? tl.chromaticAberration
+        : postProcess.chromaticAberration;
+    const midiShake = lm ? lm.macro(MACRO_SHAKE_INDEX) : NaN;
+    scalars['uCameraShake'] =
+      midiShake === midiShake
+        ? midiShake
+        : tl && tl.cameraShake === tl.cameraShake
+        ? tl.cameraShake
+        : postProcess.camera.shake;
+    const midiVig = lm ? lm.macro(MACRO_VIGNETTE_INDEX) : NaN;
+    scalars['uVignette'] =
+      midiVig === midiVig
+        ? midiVig
+        : tl && tl.vignette === tl.vignette
+        ? tl.vignette
+        : postProcess.vignette;
     scalars['uFeedbackMix'] =
       typeof baseUniforms['uFeedbackMix'] === 'number'
         ? (baseUniforms['uFeedbackMix'] as number)
@@ -1757,6 +1867,7 @@ export class StudioWebGLRenderer {
       if (this.bloomUpProgram) this.gl.deleteProgram(this.bloomUpProgram.program);
       if (this.compositeProgram) this.gl.deleteProgram(this.compositeProgram.program);
       if (this.loopBlendProgram) this.gl.deleteProgram(this.loopBlendProgram.program);
+      if (this.transitionProgram) this.gl.deleteProgram(this.transitionProgram.program);
       if (this.overlayProgram) this.gl.deleteProgram(this.overlayProgram.program);
     }
     this.overlayCompositor.dispose(this.gl);
