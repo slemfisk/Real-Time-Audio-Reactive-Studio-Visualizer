@@ -114,6 +114,7 @@ export class StudioAudioEngine {
   private monitorConnectedToSpeakers: boolean = false;
 
   private splitter: ChannelSplitterNode | null = null;
+  private stereoUpmix: GainNode | null = null;
   private analyserMono: AnalyserNode | null = null;
   private analyserLeft: AnalyserNode | null = null;
   private analyserRight: AnalyserNode | null = null;
@@ -264,6 +265,13 @@ export class StudioAudioEngine {
       this.liveZeroSink.connect(this.ctx.destination);
 
       this.splitter = this.ctx.createChannelSplitter(2);
+      // The splitter splits discretely: fed a mono stem or mic directly, its right output is
+      // silence and the stem reads as fully wide. Up-mixing to stereo first ('speakers' copies
+      // mono to L and R) gives mono sources 0 width and +1 correlation, as offline analysis does.
+      this.stereoUpmix = this.ctx.createGain();
+      this.stereoUpmix.channelCount = 2;
+      this.stereoUpmix.channelCountMode = 'explicit';
+      this.stereoUpmix.channelInterpretation = 'speakers';
       this.analyserMono = this.ctx.createAnalyser();
       this.analyserLeft = this.ctx.createAnalyser();
       this.analyserRight = this.ctx.createAnalyser();
@@ -276,7 +284,8 @@ export class StudioAudioEngine {
 
       // Analysis graph topology: analysisBus -> AnalyserMono + ChannelSplitter(L/R) -> liveZeroSink(0.0)
       this.analysisBus.connect(this.analyserMono);
-      this.analysisBus.connect(this.splitter);
+      this.analysisBus.connect(this.stereoUpmix);
+      this.stereoUpmix.connect(this.splitter);
       this.splitter.connect(this.analyserLeft, 0);
       this.splitter.connect(this.analyserRight, 1);
       this.analyserMono.connect(this.liveZeroSink);

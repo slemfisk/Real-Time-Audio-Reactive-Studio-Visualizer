@@ -4,26 +4,39 @@ import { useStudioStore } from '../store/studioStore';
 import { SHADER_SCENES, SHADER_SCENE_BY_ID } from '../webgl/shaders';
 import { studioAudioEngine } from '../audio/audioEngine';
 import { RotaryKnob } from './RotaryKnob';
+import { ColorGradeControls, OverlayBrandingSection } from './GradeOverlayControls';
+import { DspCrossoversPanel } from './DspCrossoversPanel';
+import { useAutomatedMacro, useLiveMidiVersion } from './useAutomatedMacro';
+import { MidiPanel } from './MidiPanel';
+import { FactoryPresetBrowser } from './FactoryPresetBrowser';
+import { liveMidiMacros } from '../midi/liveMidiMacros';
+import { formatHz } from '../shared/dspConfig';
 import type {
   FftSizeOption,
   ModulationCurve,
   ModulationSource,
 } from '../types/studio';
 
-const MOD_SOURCES: Array<{ value: ModulationSource; label: string }> = [
-  { value: 'uSub', label: 'Sub (20–60 Hz)' },
-  { value: 'uBass', label: 'Bass (60–250 Hz)' },
-  { value: 'uLowMid', label: 'Low-Mid (250–500 Hz)' },
-  { value: 'uMid', label: 'Mid (500–2k Hz)' },
-  { value: 'uHighMid', label: 'High-Mid (2k–6k Hz)' },
-  { value: 'uAir', label: 'Air (6k–20k Hz)' },
-  { value: 'uBeatPulse', label: 'Beat Onset Impulse' },
-  { value: 'uRms', label: 'Master RMS Loudness' },
-  { value: 'uPeak', label: 'True Peak Transient' },
-  { value: 'uStereoWidth', label: 'Stereo Decorrelation' },
-  { value: 'lfoSine', label: 'Internal LFO (Sine)' },
-  { value: 'lfoSaw', label: 'Internal LFO (Ramp)' },
-];
+/** Patch Matrix sources; the six band labels show the current crossovers. */
+function modSourceOptions(crossoversHz: readonly number[]): Array<{ value: ModulationSource; label: string }> {
+  const edges = [20, ...crossoversHz, 20000];
+  const range = (b: number) => `${formatHz(edges[b]).replace(' Hz', '')}–${formatHz(edges[b + 1])}`;
+  return [
+    { value: 'uSub', label: `Sub (${range(0)})` },
+    { value: 'uBass', label: `Bass (${range(1)})` },
+    { value: 'uLowMid', label: `Low-Mid (${range(2)})` },
+    { value: 'uMid', label: `Mid (${range(3)})` },
+    { value: 'uHighMid', label: `High-Mid (${range(4)})` },
+    { value: 'uAir', label: `Air (${range(5)})` },
+    { value: 'uTransient', label: 'Transient (adaptive onset)' },
+    { value: 'uBeatPulse', label: 'Beat Onset Impulse' },
+    { value: 'uRms', label: 'Master RMS Loudness' },
+    { value: 'uPeak', label: 'True Peak Transient' },
+    { value: 'uStereoWidth', label: 'Stereo Width (Side / Mid+Side)' },
+    { value: 'lfoSine', label: 'Internal LFO (Sine)' },
+    { value: 'lfoSaw', label: 'Internal LFO (Ramp)' },
+  ];
+}
 
 const MOD_CURVES: Array<{ value: ModulationCurve; label: string }> = [
   { value: 'linear', label: 'Linear' },
@@ -71,11 +84,26 @@ export const RightStudioDrawer: React.FC = () => {
   const addModulation = useStudioStore((s) => s.addModulation);
   const updateModulation = useStudioStore((s) => s.updateModulation);
   const removeModulation = useStudioStore((s) => s.removeModulation);
+  const modSources = React.useMemo(() => modSourceOptions(dspConfig.crossoversHz), [dspConfig.crossoversHz]);
+  // Timeline macro automation, shown on the controls it drives (base values are not changed)
+  const autoReactivity = useAutomatedMacro('reactivityGain');
+  const autoGeometry = useAutomatedMacro('geometryScale');
+  const autoBloom = useAutomatedMacro('bloomIntensity');
+  // Re-renders while MIDI moves route depths, so their knobs follow the hardware
+  useLiveMidiVersion();
 
   if (performanceMode || !rightDrawerOpen) return null;
 
   const activeScene = SHADER_SCENE_BY_ID[shaderId];
   const floatParams = activeScene.parameters.filter((p) => p.type === 'float');
+  // Same target the renderer scales: Geometry Scale, else Displacement on the classic scenes
+  const geometryKey = floatParams.some((p) => p.key === 'uGeometryScale')
+    ? 'uGeometryScale'
+    : floatParams.some((p) => p.key === 'uDisplacement')
+    ? 'uDisplacement'
+    : null;
+  const paramAutomation = (key: string) =>
+    key === 'uReactivityGain' ? autoReactivity : key === geometryKey ? autoGeometry : null;
   const colorParams = activeScene.parameters.filter((p) => p.type === 'color');
 
   const modulatableTargets = [
@@ -134,6 +162,17 @@ export const RightStudioDrawer: React.FC = () => {
           >
             Grading
           </button>
+          <button
+            type="button"
+            onClick={() => setRightTab('midi')}
+            className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              rightTab === 'midi'
+                ? 'bg-[#1E1E24] text-white'
+                : 'text-[#8A8A93] hover:text-white'
+            }`}
+          >
+            MIDI
+          </button>
         </div>
 
         <button
@@ -150,6 +189,8 @@ export const RightStudioDrawer: React.FC = () => {
       <div className="flex-1 overflow-y-auto px-5 py-4 space-y-6">
         {rightTab === 'inspector' && (
           <>
+            <FactoryPresetBrowser />
+
             {/* Shader Architecture Selector */}
             <section className="space-y-2.5">
               <div className="flex items-center justify-between">
@@ -201,6 +242,11 @@ export const RightStudioDrawer: React.FC = () => {
                       step={param.step ?? 0.01}
                       defaultValue={param.defaultValue as number}
                       accent="cyan"
+                      automatedValue={(() => {
+                        const a = paramAutomation(param.key);
+                        return a ? val * a.value : null;
+                      })()}
+                      automationSource={paramAutomation(param.key)?.source}
                       onChange={(next) => setUniform(param.key, next)}
                     />
                   );
@@ -301,6 +347,8 @@ export const RightStudioDrawer: React.FC = () => {
                 />
               </div>
             </section>
+
+            <DspCrossoversPanel />
           </>
         )}
 
@@ -359,7 +407,7 @@ export const RightStudioDrawer: React.FC = () => {
                         aria-label="Modulation Source"
                         className="w-full px-2.5 py-1.5 text-xs bg-[#09090B] text-white border border-white/10 rounded-md focus:outline-none focus:border-cyan-400"
                       >
-                        {MOD_SOURCES.map((src) => (
+                        {modSources.map((src) => (
                           <option key={src.value} value={src.value}>
                             {src.label}
                           </option>
@@ -419,6 +467,12 @@ export const RightStudioDrawer: React.FC = () => {
                       defaultValue={0.5}
                       accent="cyan"
                       formatValue={(v) => `${v >= 0 ? '+' : ''}${Math.round(v * 100)}%`}
+                      automatedValue={(() => {
+                        const midi = liveMidiMacros.routeTarget(route.id);
+                        return midi === midi ? midi : null;
+                      })()}
+                      automationSource="midi"
+                      disabled={liveMidiMacros.routeTarget(route.id) === liveMidiMacros.routeTarget(route.id)}
                       onChange={(next) => updateModulation(route.id, { amount: next })}
                     />
 
@@ -440,9 +494,13 @@ export const RightStudioDrawer: React.FC = () => {
           </section>
         )}
 
+        {rightTab === 'midi' && <MidiPanel />}
+
         {rightTab === 'post' && (
           <section className="space-y-6">
-            <div>
+            <ColorGradeControls />
+
+            <div className="border-t border-white/8 pt-4">
               <h3 className="text-sm font-medium text-white">Studio Post-Processing</h3>
               <p className="text-xs text-[#8A8A93] mt-0.5">
                 Dual-Kawase HDR Bloom, ACES Filmic tone mapping & anti-banding dither
@@ -458,6 +516,9 @@ export const RightStudioDrawer: React.FC = () => {
                 step={0.02}
                 defaultValue={0.65}
                 accent="cyan"
+                automatedValue={autoBloom ? autoBloom.value : null}
+                automationSource={autoBloom?.source}
+                disabled={autoBloom !== null}
                 onChange={(next) => setPostProcess({ bloomIntensity: next })}
               />
               <RotaryKnob
@@ -519,6 +580,8 @@ export const RightStudioDrawer: React.FC = () => {
                 </button>
               </div>
             </div>
+
+            <OverlayBrandingSection />
           </section>
         )}
       </div>

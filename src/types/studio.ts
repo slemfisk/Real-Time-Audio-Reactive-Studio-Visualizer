@@ -21,6 +21,7 @@ export type ModulationSource =
   | 'uRms'
   | 'uPeak'
   | 'uBeatPulse'
+  | 'uTransient'
   | 'uStereoWidth'
   | 'lfoSine'
   | 'lfoSaw';
@@ -36,20 +37,121 @@ export interface ModulationRoute {
   sensitivity: number; // [0.1, 4.0]
 }
 
-export interface DspConfig {
+/** DSP settings as stored in presets; crossovers and transient settings are missing from older patches. */
+export interface StoredDspConfig {
   fftSize: FftSizeOption;
   attackMs: number;
   releaseMs: number;
   inputGainDb: number;
+  crossoversHz?: number[];
+  transientAttackMs?: number;
+  transientReleaseMs?: number;
+  transientThreshold?: number;
 }
 
-export interface PostProcessConfig {
+/** Complete DSP settings, as the store and both analysis paths use them (see normalizeDspConfig). */
+export interface DspConfig extends StoredDspConfig {
+  /** Five ascending crossovers separating Sub | Bass | Low-Mid | Mid | High-Mid | Air. */
+  crossoversHz: number[];
+  /** Transient envelope attack, 1..40 ms. */
+  transientAttackMs: number;
+  /** Transient envelope release, 30..600 ms. */
+  transientReleaseMs: number;
+  /** Onset threshold as a multiple of the rolling median spectral flux, 1..3. */
+  transientThreshold: number;
+}
+
+export type ColorGradeId =
+  | 'none'
+  | 'obsidian-neon'
+  | 'phosphor-crt'
+  | 'amber-noir'
+  | 'ultraviolet'
+  | 'silver-halide'
+  | 'cyber-crimson';
+
+export type OverlayAnchor = 'bottom-left' | 'bottom-right' | 'top-left' | 'top-right' | 'bottom-center';
+
+/**
+ * Branding / HUD overlay settings: plain serializable values, saved with the patch. The logo
+ * image itself is never saved; it lives only in the browser session (studioStore.overlayLogo).
+ */
+export interface OverlayConfig {
+  /** Show Overlay: drawn on the live preview and baked into exports. */
+  enabled: boolean;
+  /** Export Only: keep the live viewport clean, still bake the overlay into exports. */
+  exportOnly: boolean;
+  title: string;
+  artist: string;
+  /** BPM + frame-accurate mm:ss.ms timecode readout. */
+  showHud: boolean;
+  anchor: OverlayAnchor;
+  /** Logo opacity, 0.1..1. */
+  opacity: number;
+  /** Logo size: its longer side as a fraction of the frame's short edge, 0.05..0.35. */
+  scale: number;
+}
+
+/** Timeline macros that keyframe lanes can automate. */
+export type TimelineMacroId = 'reactivityGain' | 'bloomIntensity' | 'geometryScale' | 'colorGradeIntensity';
+export type TimelineCurve = 'linear' | 'smooth';
+
+/** Switches the scene on a bar line (bar 1 = the grid's first downbeat). */
+export interface SceneCue {
+  id: string;
+  /** Whole bar number, 1-based. */
+  bar: number;
+  sceneId: ShaderSceneId;
+  /** Crossfade from the previous scene, starting on the downbeat: 0 = hard cut .. 2 s. */
+  fadeSec: number;
+}
+
+export interface MacroKeyframe {
+  id: string;
+  /** Bar position in beat steps: 1, 1.25 (beat 2), 1.5 ... */
+  bar: number;
+  value: number;
+  /** Interpolation from the previous keyframe into this one. */
+  curve: TimelineCurve;
+}
+
+export interface MacroLane {
+  macro: TimelineMacroId;
+  keyframes: MacroKeyframe[];
+}
+
+/**
+ * Bar-locked scene cues and macro automation. Stored as bar numbers only, so the same patch
+ * follows the beat grid of whichever stem is loaded.
+ */
+export interface TimelineConfig {
+  enabled: boolean;
+  cues: SceneCue[];
+  lanes: MacroLane[];
+}
+
+/** Post-process settings as stored in presets; grade and overlay are missing from older patches. */
+export interface StoredPostProcessConfig {
   bloomIntensity: number;
   bloomThreshold: number;
   chromaticAberration: number;
   grainAmount: number;
   feedbackDecay: number;
   strobeLimiter: boolean;
+  colorGrade?: ColorGradeId;
+  gradeIntensity?: number;
+  overlay?: OverlayConfig;
+  /** Kept in the post_process jsonb with the grade and overlay, so it needs no migration. */
+  timeline?: TimelineConfig;
+}
+
+/** Complete post-process settings, as the store and renderers use them. */
+export interface PostProcessConfig extends StoredPostProcessConfig {
+  colorGrade: ColorGradeId;
+  /** 0 = ungraded .. 1 = full preset. */
+  gradeIntensity: number;
+  overlay: OverlayConfig;
+  timeline: TimelineConfig;
 }
 
 export interface ShaderParameterDef {
@@ -83,10 +185,12 @@ export interface StudioPreset {
   userUid?: string;
   /** Checked at runtime wherever a preset arrives from storage or the network (see loadPreset). */
   shaderId: ShaderSceneId;
-  dspConfig: DspConfig;
+  /** Normalized to a full DspConfig when loaded (see normalizeDspConfig). */
+  dspConfig: StoredDspConfig;
   uniforms: Record<string, number | number[]>;
   modulations: ModulationRoute[];
-  postProcess: PostProcessConfig;
+  /** Normalized to a full PostProcessConfig when loaded (see normalizePostProcess). */
+  postProcess: StoredPostProcessConfig;
   thumbnailDataUrl?: string | null;
   forkedFromSlug?: string | null;
   forkCount?: number;
@@ -116,7 +220,12 @@ export interface LiveTelemetryState {
   uRms: number;
   uPeak: number;
   uBeatPulse: number;
+  /** Adaptive spectral-flux transient envelope, 0..1. */
+  uTransient: number;
+  /** Side energy relative to Mid + Side, scaled so uncorrelated stereo reads 1; 0 for mono. */
   uStereoWidth: number;
+  /** Smoothed L/R phase correlation, -1 (anti-phase) .. +1 (mono). */
+  uPhaseCorrelation: number;
   lfoSine: number;
   lfoSaw: number;
   rmsDb: number;
@@ -129,4 +238,32 @@ export interface LiveTelemetryState {
   renderScale: number;
   gpuRenderer: string;
   contextLost: boolean;
+}
+
+/** Hardware MIDI message kinds a binding can listen to. */
+export type MidiMessageType = 'cc' | 'note';
+
+/**
+ * One hardware control bound to one target. Hardware-specific: stored in localStorage only,
+ * never in patches (so shared /p/:slug patches stay controller-agnostic).
+ *
+ * targetId: `macro:<TimelineMacroId>`, `route:<ModulationRoute.id>` (Patch Matrix depth) or
+ * `scene:<1..7>` (scene trigger).
+ */
+export interface MidiBinding {
+  id: string;
+  /** MIDIInput.id, or 'any' to accept the control from every connected device. */
+  deviceId: string;
+  /** Human-readable device name at learn time (display only). */
+  deviceName: string;
+  /** 0..15 (shown as 1..16). */
+  channel: number;
+  type: MidiMessageType;
+  /** CC number or note number, 0..127. */
+  number: number;
+  targetId: string;
+  /** Output range the 0..127 control maps onto. */
+  min: number;
+  max: number;
+  invert: boolean;
 }

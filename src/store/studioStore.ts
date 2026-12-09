@@ -1,14 +1,38 @@
 import { create } from 'zustand';
 import type { OfflineRenderPresetId } from '../export/offlineVideoRenderer';
 
+import { normalizeOverlay, normalizePostProcess } from '../shared/postFx';
+import { normalizeDspConfig } from '../shared/dspConfig';
+import { normalizeTimeline } from '../shared/timeline';
 import { isShaderSceneId, type ShaderSceneId } from '../shared/sceneRegistry';
+import {
+  MIDI_MAX_BINDINGS,
+  defaultRangeFor,
+  liveMidiMacros,
+  makeMidiBindingId,
+  normalizeMidiBindings,
+  parseMidiTarget,
+} from '../midi/liveMidiMacros';
 import type {
+  ColorGradeId,
   DspConfig,
+  MidiBinding,
   ModulationRoute,
+  OverlayConfig,
   PostProcessConfig,
+  StoredDspConfig,
+  StoredPostProcessConfig,
   StudioPreset,
+  TimelineConfig,
 } from '../types/studio';
+import { decodeOverlayLogo } from '../webgl/overlayCompositor';
 import { SHADER_SCENE_BY_ID } from '../webgl/shaders';
+
+/** Uploaded logo: session only, never saved to localStorage or the database. */
+export interface OverlayLogo {
+  bitmap: ImageBitmap;
+  name: string;
+}
 
 /** Offline render clip, in seconds of the stem it was set on. */
 export interface OfflineTrimRange {
@@ -25,6 +49,35 @@ export interface OfflineBeatOverride {
 }
 
 const LOCAL_STORAGE_KEY = 'vektor_dsp_workspace_v1';
+/** Hardware MIDI mappings: kept apart from the workspace and never written into patches. */
+export const MIDI_BINDINGS_STORAGE_KEY = 'vektor_dsp_midi_bindings_v1';
+
+function loadMidiBindings(): MidiBinding[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(MIDI_BINDINGS_STORAGE_KEY);
+    return raw ? normalizeMidiBindings(JSON.parse(raw)) : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistMidiBindings(bindings: MidiBinding[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(MIDI_BINDINGS_STORAGE_KEY, JSON.stringify({ version: 1, bindings }));
+  } catch {
+    // Storage full or blocked: the mappings still work for this session
+  }
+}
+
+/** Drops a target's live MIDI value, so the patch / timeline value shows again. */
+function releaseLiveTarget(targetId: string): void {
+  const t = parseMidiTarget(targetId);
+  if (t) liveMidiMacros.release(t);
+}
+
+export type RightTab = 'inspector' | 'matrix' | 'post' | 'midi';
 
 export const FACTORY_PRESETS: StudioPreset[] = [
   {
@@ -321,14 +374,14 @@ function loadInitialWorkspace() {
               activePresetName: parsed.activePresetName || defaultPreset.name,
               activePresetSlug: parsed.activePresetSlug || null,
               shaderId: parsed.shaderId,
-              dspConfig: parsed.dspConfig as DspConfig,
+              dspConfig: normalizeDspConfig(parsed.dspConfig as StoredDspConfig),
               uniforms: parsed.uniforms as Record<string, number | number[]>,
               modulations: (parsed.modulations || []) as ModulationRoute[],
-              postProcess: {
+              postProcess: normalizePostProcess({
                 ...defaultPreset.postProcess,
-                ...parsed.postProcess,
+                ...(parsed.postProcess as StoredPostProcessConfig),
                 strobeLimiter: reducedMotion ? true : Boolean(parsed.postProcess.strobeLimiter),
-              } as PostProcessConfig,
+              }),
             };
           }
         }
@@ -343,13 +396,13 @@ function loadInitialWorkspace() {
     activePresetName: defaultPreset.name,
     activePresetSlug: defaultPreset.slug || null,
     shaderId: defaultPreset.shaderId,
-    dspConfig: { ...defaultPreset.dspConfig },
+    dspConfig: normalizeDspConfig(defaultPreset.dspConfig),
     uniforms: structuredClone(defaultPreset.uniforms),
     modulations: structuredClone(defaultPreset.modulations),
-    postProcess: {
+    postProcess: normalizePostProcess({
       ...defaultPreset.postProcess,
       strobeLimiter: reducedMotion ? true : defaultPreset.postProcess.strobeLimiter,
-    },
+    }),
   };
 }
 
@@ -364,10 +417,28 @@ function persistWorkspace(state: {
 }) {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(state));
+    // Only the patch: callers pass the whole store, whose UI state, session data and hardware
+    // MIDI bindings (kept under their own key) do not belong in the workspace
+    const { activePresetName, activePresetSlug, shaderId, dspConfig, uniforms, modulations, postProcess } = state;
+    window.localStorage.setItem(
+      LOCAL_STORAGE_KEY,
+      JSON.stringify({ activePresetName, activePresetSlug, shaderId, dspConfig, uniforms, modulations, postProcess })
+    );
   } catch {
     // Ignore quota errors
   }
+}
+
+/**
+ * Trusted beat grid of the loaded stem (detected with confidence, or the user's tempo override),
+ * published for the timeline and the live HUD. `key` identifies the stem (name | length | rate).
+ */
+export interface StemGridInfo {
+  key: string;
+  bpm: number;
+  downbeatSec: number;
+  durationSec: number;
+  overridden: boolean;
 }
 
 export type ActiveDrawer = 'none' | 'presets' | 'inspector' | 'patch_matrix' | 'audio_setup' | 'export';
@@ -393,7 +464,7 @@ interface StudioStoreState {
   // UI HUD State
   performanceMode: boolean;
   leftDrawerOpen: boolean;
-  rightTab: 'inspector' | 'matrix' | 'post';
+  rightTab: RightTab;
   rightDrawerOpen: boolean;
   activeModal: 'none' | 'audio' | 'save' | 'export';
   uploadedTrackName: string | null;
@@ -415,29 +486,57 @@ interface StudioStoreState {
   offlineSeamlessLoop: boolean;
   /** Requested loop crossfade; the render caps it at min(1.5 s, clip / 4). */
   offlineLoopFadeSec: number;
+  /** Branding overlay logo for this session; its settings live in postProcess.overlay. */
+  overlayLogo: OverlayLogo | null;
+  /** Trusted grid of the current stem; null without a stem or a trusted tempo. */
+  stemGrid: StemGridInfo | null;
+  /** Hardware MIDI bindings (localStorage only). */
+  midiBindings: MidiBinding[];
+  /** Target waiting for the next CC / Note On in MIDI Learn, or null. */
+  midiLearnTargetId: string | null;
+  /** True while the pop-out stage window is open. */
+  stageOutputActive: boolean;
+  /**
+   * Bumped by every successful loadPreset. The live render loop clears the feedback history
+   * when it changes, so a new look never fades in over the previous one (same scene included).
+   */
+  presetLoadSerial: number;
   toasts: StudioToast[];
 
   // Actions
-  /** Switches scene; an unregistered ID is refused with an error toast. */
+  /** Switches scene; an unregistered ID is refused with an error toast. Ignored during an offline render. */
   setShaderScene: (shaderId: string) => void;
   setUniform: (key: string, value: number | number[]) => void;
   resetUniformToDefault: (key: string) => void;
   setDspConfig: (patch: Partial<DspConfig>) => void;
   setPostProcess: (patch: Partial<PostProcessConfig>) => void;
+  // Grade, overlay and logo setters do nothing while an offline render runs
+  setColorGrade: (grade: ColorGradeId) => void;
+  setGradeIntensity: (intensity: number) => void;
+  setOverlay: (patch: Partial<OverlayConfig>) => void;
+  /** Decodes and installs a PNG / SVG logo, closing the previous one. Errors become a toast. */
+  setOverlayLogoFile: (file: File) => Promise<void>;
+  clearOverlayLogo: () => void;
+  /** Replaces the timeline (normalized). Does nothing while an offline render runs. */
+  setTimeline: (timeline: TimelineConfig) => void;
+  setStemGrid: (grid: StemGridInfo | null) => void;
   addModulation: (route?: Partial<ModulationRoute>) => void;
   updateModulation: (id: string, patch: Partial<ModulationRoute>) => void;
   removeModulation: (id: string) => void;
   /**
-   * Loads a patch. Returns false, after an error toast, if its scene is not registered: patches
-   * from the database or a shared link are only typed, not checked, until they reach here.
+   * Loads a patch in one store update. Returns false, after an error toast, if its scene is not
+   * registered (patches from the database or a shared link are only typed, not checked, until
+   * they reach here), and returns false without changes while an offline render runs.
+   * keepSession keeps the session's overlay text, timeline and Safe Mode (strobe limiter), for
+   * looks such as the factory library that carry no branding or arrangement of their own.
    */
-  loadPreset: (preset: StudioPreset) => boolean;
+  loadPreset: (preset: StudioPreset, options?: { keepSession?: boolean }) => boolean;
 
   setPerformanceMode: (enabled: boolean) => void;
   togglePerformanceMode: () => void;
   setLeftDrawerOpen: (open: boolean) => void;
   setRightDrawerOpen: (open: boolean) => void;
-  setRightTab: (tab: 'inspector' | 'matrix' | 'post') => void;
+  setRightTab: (tab: RightTab) => void;
   setActiveModal: (modal: 'none' | 'audio' | 'save' | 'export') => void;
   setUploadedTrackName: (name: string | null) => void;
   setOfflineRenderActive: (active: boolean) => void;
@@ -450,11 +549,22 @@ interface StudioStoreState {
   setOfflineSeamlessLoop: (loop: boolean) => void;
   setOfflineLoopFadeSec: (seconds: number) => void;
   setActivePresetMeta: (name: string, slug: string | null) => void;
+  /** Arms MIDI Learn for a target (null cancels). Ignored while an offline render runs. */
+  setMidiLearnTarget: (targetId: string | null) => void;
+  /** Binds a learned control to a target, replacing that target's previous binding. */
+  learnMidiBinding: (binding: Omit<MidiBinding, 'id' | 'min' | 'max' | 'invert'>) => void;
+  updateMidiBinding: (id: string, patch: Partial<Omit<MidiBinding, 'id' | 'targetId'>>) => void;
+  removeMidiBinding: (id: string) => void;
+  /** Replaces every binding (JSON import); input is normalized. Returns how many were kept. */
+  replaceMidiBindings: (raw: unknown) => number;
+  setStageOutputActive: (active: boolean) => void;
   pushToast: (kind: StudioToastKind, message: string) => void;
   dismissToast: (id: string) => void;
 }
 
 const { restoreNotice, ...initial } = loadInitialWorkspace();
+/** Bumped by every logo upload / clear, so a slow decode cannot replace a newer choice. */
+let logoLoadToken = 0;
 
 export const useStudioStore = create<StudioStoreState>((set, get) => ({
   ...initial,
@@ -472,9 +582,16 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   offlineSnapToBar: null,
   offlineSeamlessLoop: false,
   offlineLoopFadeSec: 0.5,
+  overlayLogo: null,
+  stemGrid: null,
+  midiBindings: loadMidiBindings(),
+  midiLearnTargetId: null,
+  stageOutputActive: false,
+  presetLoadSerial: 0,
   toasts: [],
 
   setShaderScene: (shaderId) => {
+    if (get().offlineRenderActive) return;
     if (!isShaderSceneId(shaderId)) {
       get().pushToast('error', `Unknown scene ${describeSceneId(shaderId)}; the current scene was kept.`);
       return;
@@ -510,13 +627,89 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   },
 
   setDspConfig: (patch) => {
-    set((s) => ({ dspConfig: { ...s.dspConfig, ...patch } }));
+    set((s) => ({ dspConfig: normalizeDspConfig({ ...s.dspConfig, ...patch }) }));
     persistWorkspace(get());
   },
 
   setPostProcess: (patch) => {
     set((s) => ({ postProcess: { ...s.postProcess, ...patch } }));
     persistWorkspace(get());
+  },
+
+  setColorGrade: (grade) => {
+    if (get().offlineRenderActive) return;
+    set((s) => ({ postProcess: normalizePostProcess({ ...s.postProcess, colorGrade: grade }) }));
+    persistWorkspace(get());
+  },
+
+  setGradeIntensity: (intensity) => {
+    if (get().offlineRenderActive || !Number.isFinite(intensity)) return;
+    set((s) => ({ postProcess: normalizePostProcess({ ...s.postProcess, gradeIntensity: intensity }) }));
+    persistWorkspace(get());
+  },
+
+  setOverlay: (patch) => {
+    if (get().offlineRenderActive) return;
+    set((s) => ({
+      postProcess: { ...s.postProcess, overlay: normalizeOverlay({ ...s.postProcess.overlay, ...patch }) },
+    }));
+    persistWorkspace(get());
+  },
+
+  setOverlayLogoFile: async (file) => {
+    if (get().offlineRenderActive) return;
+    const token = ++logoLoadToken;
+    let bitmap: ImageBitmap;
+    try {
+      bitmap = await decodeOverlayLogo(file);
+    } catch (err) {
+      if (token === logoLoadToken) {
+        get().pushToast(
+          'error',
+          `Could not load "${file.name}" as a logo: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+      return;
+    }
+    // A newer upload, or a render that started meanwhile, wins: this one is discarded
+    if (token !== logoLoadToken || get().offlineRenderActive) {
+      bitmap.close();
+      return;
+    }
+    const previous = get().overlayLogo;
+    set({ overlayLogo: { bitmap, name: file.name } });
+    previous?.bitmap.close();
+  },
+
+  clearOverlayLogo: () => {
+    if (get().offlineRenderActive) return;
+    logoLoadToken++;
+    const previous = get().overlayLogo;
+    if (!previous) return;
+    set({ overlayLogo: null });
+    previous.bitmap.close();
+  },
+
+  setTimeline: (timeline) => {
+    if (get().offlineRenderActive) return;
+    set((s) => ({ postProcess: { ...s.postProcess, timeline: normalizeTimeline(timeline) } }));
+    persistWorkspace(get());
+  },
+
+  setStemGrid: (grid) => {
+    const prev = get().stemGrid;
+    if (
+      prev === grid ||
+      (prev &&
+        grid &&
+        prev.key === grid.key &&
+        prev.bpm === grid.bpm &&
+        prev.downbeatSec === grid.downbeatSec &&
+        prev.overridden === grid.overridden)
+    ) {
+      return;
+    }
+    set({ stemGrid: grid });
   },
 
   addModulation: (partial) => {
@@ -549,7 +742,9 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
     persistWorkspace(get());
   },
 
-  loadPreset: (preset) => {
+  loadPreset: (preset, options) => {
+    // The render snapshotted the patch it is exporting; the live store must not change under it
+    if (get().offlineRenderActive) return false;
     const shaderId: unknown = preset.shaderId;
     if (typeof shaderId !== 'string' || !isShaderSceneId(shaderId)) {
       get().pushToast(
@@ -558,15 +753,27 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
       );
       return false;
     }
-    set({
+    const current = get().postProcess;
+    const storedPost: StoredPostProcessConfig = options?.keepSession
+      ? {
+          ...preset.postProcess,
+          overlay: current.overlay,
+          timeline: current.timeline,
+          strobeLimiter: current.strobeLimiter,
+        }
+      : preset.postProcess;
+    set((s) => ({
       activePresetName: preset.name,
       activePresetSlug: preset.slug || null,
       shaderId,
-      dspConfig: { ...preset.dspConfig },
+      // Older patches have no crossovers / transient settings: they load the defaults
+      dspConfig: normalizeDspConfig(preset.dspConfig),
       uniforms: structuredClone(preset.uniforms),
       modulations: structuredClone(preset.modulations),
-      postProcess: { ...preset.postProcess },
-    });
+      // Older patches have no grade or overlay: they load Neutral with the overlay off
+      postProcess: normalizePostProcess(storedPost),
+      presetLoadSerial: s.presetLoadSerial + 1,
+    }));
     persistWorkspace(get());
     return true;
   },
@@ -578,7 +785,9 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   setRightTab: (tab) => set({ rightTab: tab, rightDrawerOpen: true }),
   setActiveModal: (modal) => set({ activeModal: modal }),
   setUploadedTrackName: (name) => set({ uploadedTrackName: name }),
-  setOfflineRenderActive: (active) => set({ offlineRenderActive: active }),
+  // A render also cancels MIDI Learn: controller input is ignored until it ends
+  setOfflineRenderActive: (active) =>
+    set(active ? { offlineRenderActive: true, midiLearnTargetId: null } : { offlineRenderActive: false }),
   // The preset is part of what a render reads, so it cannot change while one runs
   setOfflineRenderPresetId: (id) => {
     if (!get().offlineRenderActive) set({ offlineRenderPresetId: id });
@@ -605,6 +814,53 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
     set({ activePresetName: name, activePresetSlug: slug });
     persistWorkspace(get());
   },
+  setMidiLearnTarget: (targetId) => {
+    if (targetId !== null && (get().offlineRenderActive || !parseMidiTarget(targetId))) return;
+    set({ midiLearnTargetId: targetId });
+  },
+  learnMidiBinding: (learned) => {
+    if (get().offlineRenderActive || !parseMidiTarget(learned.targetId)) return;
+    const previous = get().midiBindings.find((b) => b.targetId === learned.targetId);
+    const range = previous ? { min: previous.min, max: previous.max } : defaultRangeFor(learned.targetId);
+    const binding: MidiBinding = {
+      ...learned,
+      id: previous ? previous.id : makeMidiBindingId(),
+      min: range.min,
+      max: range.max,
+      invert: previous ? previous.invert : false,
+    };
+    const others = get().midiBindings.filter((b) => b.targetId !== learned.targetId);
+    if (!previous && others.length >= MIDI_MAX_BINDINGS) {
+      get().pushToast('error', `At most ${MIDI_MAX_BINDINGS} MIDI bindings; remove one first.`);
+      return;
+    }
+    const midiBindings = [...others, binding];
+    set({ midiBindings, midiLearnTargetId: null });
+    persistMidiBindings(midiBindings);
+  },
+  updateMidiBinding: (id, patch) => {
+    const midiBindings = normalizeMidiBindings(
+      get().midiBindings.map((b) => (b.id === id ? { ...b, ...patch, id: b.id, targetId: b.targetId } : b))
+    );
+    set({ midiBindings });
+    persistMidiBindings(midiBindings);
+  },
+  removeMidiBinding: (id) => {
+    const removed = get().midiBindings.find((b) => b.id === id);
+    if (!removed) return;
+    const midiBindings = get().midiBindings.filter((b) => b.id !== id);
+    releaseLiveTarget(removed.targetId);
+    set({ midiBindings });
+    persistMidiBindings(midiBindings);
+  },
+  replaceMidiBindings: (raw) => {
+    const midiBindings = normalizeMidiBindings(raw);
+    liveMidiMacros.releaseAll();
+    set({ midiBindings, midiLearnTargetId: null });
+    persistMidiBindings(midiBindings);
+    return midiBindings.length;
+  },
+  setStageOutputActive: (active) => set({ stageOutputActive: active }),
   pushToast: (kind, message) => {
     const id = `toast_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     set((s) => ({

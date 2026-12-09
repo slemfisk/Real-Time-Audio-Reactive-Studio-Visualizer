@@ -4,6 +4,7 @@ import {
   SPECTRUM_SMOOTHING_TIME_CONSTANT,
   createTelemetryState,
 } from './reactivityCore';
+import { normalizeDspConfig } from '../shared/dspConfig';
 
 /**
  * The live AnalyserNode applies a Blackman window (coherent gain 0.42); the offline path uses a
@@ -175,7 +176,8 @@ export class OfflineAudioAnalyzer {
     this.fftSize = fftSize;
     // The live analysers sit after the analysis-bus input gain, so apply it here too
     this.inputGain = Math.pow(10, options.dspConfig.inputGainDb / 20);
-    this.dspConfig = { ...options.dspConfig };
+    // Snapshot (crossovers included) so a store edit mid-render cannot change the analysis
+    this.dspConfig = normalizeDspConfig(options.dspConfig);
     this.strobeLimiter = options.strobeLimiter;
     this.originSample = Math.max(0, Math.floor(options.originSample ?? 0));
     this.originSec = options.originSec ?? 0;

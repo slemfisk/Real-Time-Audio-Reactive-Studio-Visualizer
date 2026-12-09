@@ -42,6 +42,8 @@ import { useStudioStore } from '../store/studioStore';
 import type { AudioSourceType } from '../types/studio';
 import type { StudioWebGLRenderer } from '../webgl/renderer';
 import { SHADER_SCENE_BY_ID } from '../webgl/shaders';
+import { describeGradeAndOverlay } from './GradeOverlayControls';
+import { BatchQueueSection } from './BatchQueueSection';
 import {
   OfflineTrimSection,
   TrimScrubber,
@@ -214,6 +216,9 @@ const FrameGuideToggle: React.FC<{
 
 export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ bridge }) => {
   const uploadedTrackName = useStudioStore((s) => s.uploadedTrackName);
+  const postProcess = useStudioStore((s) => s.postProcess);
+  const hasOverlayLogo = useStudioStore((s) => s.overlayLogo !== null);
+  const gradeSummary = describeGradeAndOverlay(postProcess, hasOverlayLogo);
   const setOfflineRenderActive = useStudioStore((s) => s.setOfflineRenderActive);
   const setActiveModal = useStudioStore((s) => s.setActiveModal);
   const pushToast = useStudioStore((s) => s.pushToast);
@@ -264,6 +269,9 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   // Clip of the current render, frozen at its start, for the locked view and its playhead
   const [renderClip, setRenderClip] = useState<{ trim: TrimSeconds; label: string } | null>(null);
+  // Single render, or the multi-format batch queue
+  const [mode, setMode] = useState<'single' | 'queue'>('single');
+  const [batchRunning, setBatchRunning] = useState(false);
 
   useEffect(() => {
     const sync = () => {
@@ -426,6 +434,7 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
       seamlessLoop,
       loopFadeSec,
       bpm: filenameBpm,
+      downbeatSec: grid ? grid.downbeatSec : null,
     };
     const frames = computeClipFrames(clip.startSec, clip.endSec);
     const suggestedName = buildOfflineRenderFilename(renderPreset, {
@@ -677,15 +686,35 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
         Steps through the decoded stem one frame at a time and encodes every frame with WebCodecs, so exports never drop frames, even on heavy raymarched scenes. Audio reactivity is computed from the file itself, so the same patch always renders the same video.
       </p>
 
-      <div className="space-y-2">
-        <PresetSelector value={presetId} onChange={setPresetId} disabled={false} />
-        <FrameGuideToggle
-          checked={showFrameGuide}
-          onChange={setShowFrameGuide}
-          disabled={false}
-          aspectLabel={preset.aspectLabel}
-        />
+      <div role="tablist" aria-label="Offline render mode" className="grid grid-cols-2 gap-1 p-1 bg-[#09090B] border border-white/8 rounded-lg">
+        {(['single', 'queue'] as const).map((m) => (
+          <button
+            key={m}
+            type="button"
+            role="tab"
+            aria-selected={mode === m}
+            disabled={batchRunning}
+            onClick={() => setMode(m)}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors disabled:cursor-not-allowed ${
+              mode === m ? 'bg-white/10 text-white' : 'text-[#8A8A93] hover:text-white'
+            }`}
+          >
+            {m === 'single' ? 'Single Render' : 'Batch Queue'}
+          </button>
+        ))}
       </div>
+
+      {mode === 'single' && (
+        <div className="space-y-2">
+          <PresetSelector value={presetId} onChange={setPresetId} disabled={false} />
+          <FrameGuideToggle
+            checked={showFrameGuide}
+            onChange={setShowFrameGuide}
+            disabled={false}
+            aspectLabel={preset.aspectLabel}
+          />
+        </div>
+      )}
 
       {sourceReady && trim && stem && (
         <OfflineTrimSection
@@ -697,7 +726,7 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
           snapToBar={snapToBar}
           seamlessLoop={seamlessLoop}
           loopFadeSec={loopFadeSec}
-          locked={false}
+          locked={batchRunning}
           playheadSec={null}
           onTrimChange={updateTrim}
           onSnapChange={(snap) => setSnapPreference(snap)}
@@ -711,142 +740,175 @@ export const OfflineRenderPanel: React.FC<{ bridge: OfflineRenderBridge }> = ({ 
         />
       )}
 
-      <dl className="grid grid-cols-3 gap-3 text-xs">
-        <div className="px-3 py-2 bg-[#09090B] border border-white/8 rounded-lg">
-          <dt className="text-[#8A8A93]">Video</dt>
-          <dd className="mt-0.5 font-mono tabular-nums text-[#F4F4F6]">
-            {preset.width}×{preset.height} · 60.00 fps
-          </dd>
-        </div>
-        <div className="px-3 py-2 bg-[#09090B] border border-white/8 rounded-lg">
-          <dt className="text-[#8A8A93]">Codec</dt>
-          <dd className="mt-0.5 font-mono tabular-nums text-[#F4F4F6]">
-            H.264 · {preset.videoBitrate / 1_000_000} Mbps
-          </dd>
-        </div>
-        <div className="px-3 py-2 bg-[#09090B] border border-white/8 rounded-lg">
-          <dt className="text-[#8A8A93]">Audio</dt>
-          <dd className="mt-0.5 font-mono tabular-nums text-[#F4F4F6]">
-            AAC · {OFFLINE_AUDIO_BITRATE / 1000} kbps
-          </dd>
-        </div>
-      </dl>
-
-      {sourceReady ? (
-        <div className="flex items-center justify-between gap-3 px-3 py-2.5 bg-[#09090B] border border-white/10 rounded-lg text-xs">
-          <span className="min-w-0">
-            <span className="block truncate text-[#E4E4E7]">{uploadedTrackName || 'Local stem'}</span>
-            {plannedFilename && (
-              <span className="block truncate font-mono text-[10px] text-[#71717A]" title="File name">
-                {plannedFilename}
-              </span>
-            )}
-          </span>
-          <span className="font-mono tabular-nums text-[#A1A1AA] whitespace-nowrap shrink-0 text-right">
-            {estimatedFrames !== null
-              ? `${(estimatedFrames / OFFLINE_RENDER_FPS).toFixed(3)} s · ${estimatedFrames.toLocaleString()} frames`
-              : sourceDuration !== null
-              ? formatClock(sourceDuration * 1000)
-              : '—'}
-            {estimatedBytes !== null && (
-              <span className="block text-[10px] text-[#71717A]">~{formatBytes(estimatedBytes)}</span>
-            )}
-          </span>
-        </div>
-      ) : (
-        <div
-          id="offline-render-disabled-reason"
-          className="flex items-start justify-between gap-3 px-3 py-2.5 bg-amber-500/10 border border-amber-500/30 rounded-lg text-xs text-amber-200"
-        >
-          <span className="leading-relaxed">{disabledReason}</span>
-          {isOfflineRenderSupported() && (
-            <button
-              type="button"
-              onClick={() => setActiveModal('audio')}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 font-medium bg-white/10 hover:bg-white/15 text-white rounded-md whitespace-nowrap shrink-0"
-            >
-              <Upload className="w-3.5 h-3.5" />
-              Load Stem
-            </button>
-          )}
-        </div>
-      )}
-
-      {sourceReady && largeInMemoryRender && estimatedBytes !== null && (
-        <div className="flex items-start gap-2 text-xs text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2.5">
-          <TriangleAlert className="w-4 h-4 text-amber-400 shrink-0 mt-px" />
-          <span className="leading-relaxed">
-            This browser can't stream renders to disk, so the whole MP4 (~{formatBytes(estimatedBytes)}) is held in RAM until the render finishes. Long renders here use a lot of memory; Chrome or Edge on an https or localhost page write straight to disk instead.
-          </span>
-        </div>
-      )}
-
-      {status === 'error' && error && (
-        <p className="text-xs text-amber-400 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2">
-          {error}
-        </p>
-      )}
-
-      {status === 'cancelled' && (
-        <p className="text-xs text-[#A1A1AA] bg-white/5 border border-white/10 rounded-lg px-3 py-2">
-          Render cancelled.
-          {activeOutput?.filename && ` The unfinished ${activeOutput.filename} was discarded.`} Encoders were closed and the live preview has been restored.
-        </p>
-      )}
-
-      {status === 'done' && result && (
-        <div className="flex items-start gap-2 text-xs text-emerald-200 bg-emerald-500/10 border border-emerald-500/30 rounded-lg px-3 py-2.5">
-          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-px" />
-          <span className="leading-relaxed">
-            {result.output.kind === 'disk' && (
-              <>
-                Saved <span className="font-medium text-emerald-100">{result.output.filename}</span> (
-                {formatBytes(result.output.bytes)}).{' '}
-              </>
-            )}
-            {result.preset.aspectLabel} {result.preset.width}×{result.preset.height},{' '}
-            {result.totalFrames.toLocaleString()} frames ({result.durationSeconds.toFixed(3)} s
-            {result.clip.seamlessLoop ? ', seamless loop' : ''}) rendered in{' '}
-            {formatClock(result.wallSeconds * 1000)} · {result.videoCodec}{' '}
-            {result.acceleration === 'prefer-hardware' ? 'hardware' : 'software'} + {result.audioCodec}
-          </span>
-        </div>
-      )}
-
-      <div className="pt-1 flex items-center justify-between gap-2">
-        <OutputModeBadge mode={directToDisk ? 'disk' : 'memory'} />
-        <div className="flex items-center gap-2">
-          {status === 'done' && result?.output.kind === 'memory' && downloadUrl && (
-            <a
-              href={downloadUrl}
-              download={result.output.filename}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-emerald-500 hover:bg-emerald-400 text-[#09090B] rounded-lg transition-colors whitespace-nowrap shrink-0"
-            >
-              <Download className="w-3.5 h-3.5" />
-              Download MP4
-            </a>
-          )}
-          {/* Disabled buttons swallow hover, so the tooltip lives on a focusable wrapper */}
-          <span
-            title={disabledReason ?? undefined}
-            tabIndex={disabledReason ? 0 : undefined}
-            className="inline-flex rounded-lg"
-          >
-            <button
-              type="button"
-              onClick={handleStart}
-              disabled={disabledReason !== null}
-              aria-describedby={disabledReason ? 'offline-render-disabled-reason' : undefined}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-cyan-500 hover:bg-cyan-400 disabled:bg-white/10 disabled:text-[#71717A] disabled:cursor-not-allowed disabled:pointer-events-none text-[#09090B] rounded-lg transition-colors whitespace-nowrap shrink-0"
-            >
-              <Clapperboard className="w-3.5 h-3.5" />
-              {status === 'done' ? 'Render Again' : 'Start Offline Render'}
-              {/* An ellipsis says a dialog (the save picker) comes next */}
-              {directToDisk && '…'}
-            </button>
-          </span>
-        </div>
+      {/* Stays mounted in single mode too, so the queue survives switching tabs */}
+      <div hidden={mode !== 'queue'}>
+        <BatchQueueSection
+          bridge={bridge}
+          stem={stem}
+          grid={grid}
+          trim={trim}
+          loopFadeSec={loopFadeSec}
+          disabledReason={disabledReason}
+          onRunningChange={setBatchRunning}
+        />
       </div>
+
+      {mode === 'single' && (
+        <>
+          <dl className="grid grid-cols-3 gap-3 text-xs">
+            <div className="px-3 py-2 bg-[#09090B] border border-white/8 rounded-lg">
+              <dt className="text-[#8A8A93]">Video</dt>
+              <dd className="mt-0.5 font-mono tabular-nums text-[#F4F4F6]">
+                {preset.width}×{preset.height} · 60.00 fps
+              </dd>
+            </div>
+            <div className="px-3 py-2 bg-[#09090B] border border-white/8 rounded-lg">
+              <dt className="text-[#8A8A93]">Codec</dt>
+              <dd className="mt-0.5 font-mono tabular-nums text-[#F4F4F6]">
+                H.264 · {preset.videoBitrate / 1_000_000} Mbps
+              </dd>
+            </div>
+            <div className="px-3 py-2 bg-[#09090B] border border-white/8 rounded-lg">
+              <dt className="text-[#8A8A93]">Audio</dt>
+              <dd className="mt-0.5 font-mono tabular-nums text-[#F4F4F6]">
+                AAC · {OFFLINE_AUDIO_BITRATE / 1000} kbps
+              </dd>
+            </div>
+          </dl>
+
+          <dl
+            className="grid grid-cols-2 gap-3 text-xs"
+            title="Set in Inspector → Grading. Baked into the export exactly as previewed."
+          >
+            <div className="px-3 py-2 bg-[#09090B] border border-white/8 rounded-lg min-w-0">
+              <dt className="text-[#8A8A93]">Color Grade</dt>
+              <dd className="mt-0.5 truncate text-[#F4F4F6]">{gradeSummary.grade}</dd>
+            </div>
+            <div className="px-3 py-2 bg-[#09090B] border border-white/8 rounded-lg min-w-0">
+              <dt className="text-[#8A8A93]">Overlay</dt>
+              <dd className="mt-0.5 truncate text-[#F4F4F6]" title={gradeSummary.overlay}>
+                {gradeSummary.overlay}
+              </dd>
+            </div>
+          </dl>
+
+          {sourceReady ? (
+            <div className="flex items-center justify-between gap-3 px-3 py-2.5 bg-[#09090B] border border-white/10 rounded-lg text-xs">
+              <span className="min-w-0">
+                <span className="block truncate text-[#E4E4E7]">{uploadedTrackName || 'Local stem'}</span>
+                {plannedFilename && (
+                  <span className="block truncate font-mono text-[10px] text-[#71717A]" title="File name">
+                    {plannedFilename}
+                  </span>
+                )}
+              </span>
+              <span className="font-mono tabular-nums text-[#A1A1AA] whitespace-nowrap shrink-0 text-right">
+                {estimatedFrames !== null
+                  ? `${(estimatedFrames / OFFLINE_RENDER_FPS).toFixed(3)} s · ${estimatedFrames.toLocaleString()} frames`
+                  : sourceDuration !== null
+                  ? formatClock(sourceDuration * 1000)
+                  : '—'}
+                {estimatedBytes !== null && (
+                  <span className="block text-[10px] text-[#71717A]">~{formatBytes(estimatedBytes)}</span>
+                )}
+              </span>
+            </div>
+          ) : (
+            <div
+              id="offline-render-disabled-reason"
+              className="flex items-start justify-between gap-3 px-3 py-2.5 bg-amber-500/10 border border-amber-500/30 rounded-lg text-xs text-amber-200"
+            >
+              <span className="leading-relaxed">{disabledReason}</span>
+              {isOfflineRenderSupported() && (
+                <button
+                  type="button"
+                  onClick={() => setActiveModal('audio')}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 font-medium bg-white/10 hover:bg-white/15 text-white rounded-md whitespace-nowrap shrink-0"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  Load Stem
+                </button>
+              )}
+            </div>
+          )}
+
+          {sourceReady && largeInMemoryRender && estimatedBytes !== null && (
+            <div className="flex items-start gap-2 text-xs text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2.5">
+              <TriangleAlert className="w-4 h-4 text-amber-400 shrink-0 mt-px" />
+              <span className="leading-relaxed">
+                This browser can't stream renders to disk, so the whole MP4 (~{formatBytes(estimatedBytes)}) is held in RAM until the render finishes. Long renders here use a lot of memory; Chrome or Edge on an https or localhost page write straight to disk instead.
+              </span>
+            </div>
+          )}
+
+          {status === 'error' && error && (
+            <p className="text-xs text-amber-400 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2">
+              {error}
+            </p>
+          )}
+
+          {status === 'cancelled' && (
+            <p className="text-xs text-[#A1A1AA] bg-white/5 border border-white/10 rounded-lg px-3 py-2">
+              Render cancelled.
+              {activeOutput?.filename && ` The unfinished ${activeOutput.filename} was discarded.`} Encoders were closed and the live preview has been restored.
+            </p>
+          )}
+
+          {status === 'done' && result && (
+            <div className="flex items-start gap-2 text-xs text-emerald-200 bg-emerald-500/10 border border-emerald-500/30 rounded-lg px-3 py-2.5">
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-px" />
+              <span className="leading-relaxed">
+                {result.output.kind === 'disk' && (
+                  <>
+                    Saved <span className="font-medium text-emerald-100">{result.output.filename}</span> (
+                    {formatBytes(result.output.bytes)}).{' '}
+                  </>
+                )}
+                {result.preset.aspectLabel} {result.preset.width}×{result.preset.height},{' '}
+                {result.totalFrames.toLocaleString()} frames ({result.durationSeconds.toFixed(3)} s
+                {result.clip.seamlessLoop ? ', seamless loop' : ''}) rendered in{' '}
+                {formatClock(result.wallSeconds * 1000)} · {result.videoCodec}{' '}
+                {result.acceleration === 'prefer-hardware' ? 'hardware' : 'software'} + {result.audioCodec}
+              </span>
+            </div>
+          )}
+
+          <div className="pt-1 flex items-center justify-between gap-2">
+            <OutputModeBadge mode={directToDisk ? 'disk' : 'memory'} />
+            <div className="flex items-center gap-2">
+              {status === 'done' && result?.output.kind === 'memory' && downloadUrl && (
+                <a
+                  href={downloadUrl}
+                  download={result.output.filename}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-emerald-500 hover:bg-emerald-400 text-[#09090B] rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Download MP4
+                </a>
+              )}
+              {/* Disabled buttons swallow hover, so the tooltip lives on a focusable wrapper */}
+              <span
+                title={disabledReason ?? undefined}
+                tabIndex={disabledReason ? 0 : undefined}
+                className="inline-flex rounded-lg"
+              >
+                <button
+                  type="button"
+                  onClick={handleStart}
+                  disabled={disabledReason !== null}
+                  aria-describedby={disabledReason ? 'offline-render-disabled-reason' : undefined}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-cyan-500 hover:bg-cyan-400 disabled:bg-white/10 disabled:text-[#71717A] disabled:cursor-not-allowed disabled:pointer-events-none text-[#09090B] rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Clapperboard className="w-3.5 h-3.5" />
+                  {status === 'done' ? 'Render Again' : 'Start Offline Render'}
+                  {/* An ellipsis says a dialog (the save picker) comes next */}
+                  {directToDisk && '…'}
+                </button>
+              </span>
+            </div>
+          </div>
+        </>
+      )}
     </div>
   );
 };

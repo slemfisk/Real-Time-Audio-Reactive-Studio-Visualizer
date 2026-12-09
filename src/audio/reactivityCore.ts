@@ -1,12 +1,24 @@
 import type { DspConfig, LiveTelemetryState } from '../types/studio';
 import {
+  computeBandSpectralFlux,
   computeLogarithmicBands,
   computeSpectralFluxOnset,
   computeStereoAndDynamics,
+  createTransientDetectorState,
   normalizeDbToUnit,
+  resetTransientDetector,
   stepEnvelopeFollower,
+  stepTransientDetector,
+  stepTransientEnvelope,
+  writeBandEdges,
   type StereoDynamicsScratch,
 } from './dspMath';
+
+/** Smoothing of the phase-correlation readout (one-pole, seconds). */
+const CORRELATION_TAU_SEC = 0.12;
+/** Strobe limiter caps the transient envelope like it caps the beat pulse. */
+const STROBE_TRANSIENT_CAP = 0.45;
+const STROBE_TRANSIENT_MIN_RELEASE_MS = 220;
 
 /** Width of the 1024 x 2 audio texture (Row 0: spectrum, Row 1: waveform). */
 export const AUDIO_TEXTURE_WIDTH = 1024;
@@ -30,7 +42,9 @@ export function createTelemetryState(): LiveTelemetryState {
     uRms: 0,
     uPeak: 0,
     uBeatPulse: 0,
+    uTransient: 0,
     uStereoWidth: 0,
+    uPhaseCorrelation: 1,
     lfoSine: 0,
     lfoSaw: 0,
     rmsDb: -96,
@@ -71,7 +85,12 @@ export class ReactivityCore {
     rmsDb: -96,
     peakDb: -96,
     stereoWidth: 0,
+    phaseCorrelation: 1,
   };
+  /** Band edges in Hz (20, five crossovers, 20000), refreshed from dspConfig every frame. */
+  private readonly bandEdges: Float32Array = new Float32Array(7);
+  private readonly transientPrevMag: Float32Array = new Float32Array(2048);
+  private readonly transientState = createTransientDetectorState();
   private readonly logNormLut: Float32Array = new Float32Array(AUDIO_TEXTURE_WIDTH);
 
   constructor() {
@@ -96,6 +115,9 @@ export class ReactivityCore {
     dyn.rmsDb = -96;
     dyn.peakDb = -96;
     dyn.stereoWidth = 0;
+    dyn.phaseCorrelation = 1;
+    this.transientPrevMag.fill(0);
+    resetTransientDetector(this.transientState);
 
     t.uSub = 0;
     t.uBass = 0;
@@ -106,7 +128,9 @@ export class ReactivityCore {
     t.uRms = 0;
     t.uPeak = 0;
     t.uBeatPulse = 0;
+    t.uTransient = 0;
     t.uStereoWidth = 0;
+    t.uPhaseCorrelation = 1;
     t.rmsDb = -96;
     t.peakDb = -96;
     t.lufsApprox = -70;
@@ -140,6 +164,9 @@ export class ReactivityCore {
     t.uRms *= 0.92;
     t.uPeak *= 0.9;
     t.uBeatPulse *= 0.88;
+    t.uTransient = stepTransientEnvelope(t.uTransient, 0, dtSeconds, 1, dspConfig.transientReleaseMs);
+    t.uStereoWidth = stepEnvelopeFollower(t.uStereoWidth, 0, dtSeconds, 35, 250);
+    t.uPhaseCorrelation += (1 - t.uPhaseCorrelation) * (1 - Math.exp(-dtSeconds / CORRELATION_TAU_SEC));
   }
 
   /**
@@ -168,7 +195,8 @@ export class ReactivityCore {
   ): void {
     const binLen = fftSize >> 1;
 
-    computeLogarithmicBands(spectrumDb, binLen, sampleRate, fftSize, this.rawBands);
+    writeBandEdges(dspConfig.crossoversHz, this.bandEdges);
+    computeLogarithmicBands(spectrumDb, binLen, sampleRate, fftSize, this.bandEdges, this.rawBands);
 
     for (let b = 0; b < 6; b++) {
       this.smoothedBands[b] = stepEnvelopeFollower(
@@ -192,6 +220,29 @@ export class ReactivityCore {
       strobeLimiter
     );
 
+    // Transient: per-band flux against the adaptive median threshold, then attack / release
+    const flux = computeBandSpectralFlux(
+      spectrumDb,
+      binLen,
+      sampleRate,
+      fftSize,
+      this.bandEdges,
+      this.transientPrevMag
+    );
+    let strength = stepTransientDetector(this.transientState, flux, dspConfig.transientThreshold);
+    let releaseMs = dspConfig.transientReleaseMs;
+    if (strobeLimiter) {
+      strength = Math.min(STROBE_TRANSIENT_CAP, strength * 0.65);
+      if (releaseMs < STROBE_TRANSIENT_MIN_RELEASE_MS) releaseMs = STROBE_TRANSIENT_MIN_RELEASE_MS;
+    }
+    t.uTransient = stepTransientEnvelope(
+      t.uTransient,
+      strength,
+      dtSeconds,
+      dspConfig.transientAttackMs,
+      releaseMs
+    );
+
     const dyn = this.dynamicsScratch;
     computeStereoAndDynamics(leftTime, rightTime, fftSize, dyn);
 
@@ -207,6 +258,8 @@ export class ReactivityCore {
     t.uRms = stepEnvelopeFollower(t.uRms, instantRms, dtSeconds, 15, 160);
     t.uPeak = stepEnvelopeFollower(t.uPeak, instantPeak, dtSeconds, 4, 220);
     t.uStereoWidth = stepEnvelopeFollower(t.uStereoWidth, dyn.stereoWidth, dtSeconds, 35, 250);
+    t.uPhaseCorrelation +=
+      (dyn.phaseCorrelation - t.uPhaseCorrelation) * (1 - Math.exp(-dtSeconds / CORRELATION_TAU_SEC));
     t.rmsDb = dyn.rmsDb;
     t.peakDb = instantPeak > 0.000015 ? Math.max(-96, 20 * Math.log10(instantPeak)) : -96;
     t.lufsApprox = Math.max(-70, dyn.rmsDb - 0.691);

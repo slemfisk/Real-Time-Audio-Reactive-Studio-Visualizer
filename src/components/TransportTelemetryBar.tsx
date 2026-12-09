@@ -1,7 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ExternalLink,
   EyeOff,
   Maximize2,
+  MonitorPlay,
+  X,
   Mic,
   Pause,
   Play,
@@ -13,11 +16,14 @@ import {
 import { studioAudioEngine } from '../audio/audioEngine';
 import { PERCEPTUAL_BANDS } from '../audio/dspMath';
 import { useStudioStore } from '../store/studioStore';
+import { popoutStage } from '../webgl/popoutStage';
 import type { AudioSourceType, TestSignalMode } from '../types/studio';
 
 interface TransportTelemetryBarProps {
   audioReady: boolean;
   onEnsureAudioStarted: () => Promise<void>;
+  /** Opens the borderless pop-out stage window (must run in the click handler). */
+  onOpenStage: () => void;
 }
 
 const TEST_SIGNAL_LABELS: Record<TestSignalMode, string> = {
@@ -31,7 +37,9 @@ const TEST_SIGNAL_LABELS: Record<TestSignalMode, string> = {
 export const TransportTelemetryBar: React.FC<TransportTelemetryBarProps> = ({
   audioReady,
   onEnsureAudioStarted,
+  onOpenStage,
 }) => {
+  const stageOutputActive = useStudioStore((s) => s.stageOutputActive);
   const performanceMode = useStudioStore((s) => s.performanceMode);
   const dspConfig = useStudioStore((s) => s.dspConfig);
   const postProcess = useStudioStore((s) => s.postProcess);
@@ -52,7 +60,8 @@ export const TransportTelemetryBar: React.FC<TransportTelemetryBarProps> = ({
   const peakReadoutRef = useRef<HTMLButtonElement | null>(null);
   const fpsReadoutRef = useRef<HTMLSpanElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const bandsScratchRef = useRef<Float32Array>(new Float32Array(6));
+  // Lazy: useRef(new Float32Array(6)) would build a throwaway array on every re-render
+  const [bandsScratch] = useState(() => new Float32Array(6));
 
   useEffect(() => {
     const sync = () => {
@@ -103,7 +112,7 @@ export const TransportTelemetryBar: React.FC<TransportTelemetryBarProps> = ({
           const h = canvas.height;
           ctx.clearRect(0, 0, w, h);
 
-          const bands = bandsScratchRef.current;
+          const bands = bandsScratch;
           bands[0] = t.uSub;
           bands[1] = t.uBass;
           bands[2] = t.uLowMid;
@@ -396,6 +405,36 @@ export const TransportTelemetryBar: React.FC<TransportTelemetryBarProps> = ({
           <ShieldCheck className="w-3.5 h-3.5" />
           Safe Mode
         </button>
+
+        {stageOutputActive ? (
+          <span
+            role="status"
+            aria-label="Stage Output Active"
+            className="inline-flex items-center gap-1.5 pl-2.5 pr-1 py-1 text-xs font-medium rounded-lg border bg-violet-500/15 border-violet-400/40 text-violet-200 whitespace-nowrap shrink-0"
+          >
+            <MonitorPlay className="w-3.5 h-3.5" />
+            Stage Output Active
+            <button
+              type="button"
+              onClick={() => popoutStage.close()}
+              aria-label="Close Stage"
+              title="Close Stage"
+              className="ml-0.5 p-1 rounded-md text-violet-200 hover:text-white hover:bg-white/10"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </span>
+        ) : (
+          <button
+            type="button"
+            onClick={onOpenStage}
+            title="Open a borderless stage window for a second monitor or projector"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border bg-[#09090B] border-white/10 text-[#8A8A93] hover:text-white transition-colors whitespace-nowrap shrink-0"
+          >
+            <ExternalLink className="w-3.5 h-3.5" />
+            Pop-Out Stage
+          </button>
+        )}
 
         <button
           type="button"
