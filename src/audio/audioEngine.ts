@@ -11,6 +11,7 @@ import {
   SPECTRUM_SMOOTHING_TIME_CONSTANT,
   createTelemetryState,
 } from './reactivityCore';
+import { liveStemBank } from './stemSidechain';
 
 const WORKLET_MODULE_CODE = `
 class StudioMeterProcessor extends AudioWorkletProcessor {
@@ -520,6 +521,15 @@ export class StudioAudioEngine {
     return this.sourceType === 'file' && this.sourceFile !== null;
   }
 
+  /**
+   * Decodes an analysis-only sidechain stem at the AudioContext sample rate (the rate the
+   * Master is decoded at). Throws until studio audio has been initialized.
+   */
+  public async decodeSidechainStem(data: ArrayBuffer): Promise<AudioBuffer> {
+    if (!this.ctx) throw new Error('Start studio audio before loading stems.');
+    return this.ctx.decodeAudioData(data);
+  }
+
   /** Duration of the active stem in seconds, or null while it is still unknown. */
   public getSourceDurationSeconds(): number | null {
     if (this.decodedFileBuffer) return this.decodedFileBuffer.duration;
@@ -981,6 +991,15 @@ export class StudioAudioEngine {
   ): void {
     const t = this.telemetry;
     this.reactivity.beginFrame(t, elapsedSeconds, dtSeconds);
+
+    // Sidechain stems follow the Master's playback position (no audio nodes: they are never
+    // heard), so seeks, pauses and loops apply to them automatically
+    const el = this.audioElement;
+    const stemTime =
+      this.sourceType === 'file' && el !== null && !el.paused && this.ctx?.state === 'running'
+        ? el.currentTime
+        : -1;
+    liveStemBank.process(t, stemTime, dtSeconds, strobeLimiter);
 
     if (
       !this.ctx ||

@@ -894,6 +894,14 @@ export class StudioWebGLRenderer {
         return t.uTransient;
       case 'uStereoWidth':
         return t.uStereoWidth;
+      case 'stemDrums':
+        return t.stemDrums;
+      case 'stemBass':
+        return t.stemBass;
+      case 'stemVocals':
+        return t.stemVocals;
+      case 'stemOther':
+        return t.stemOther;
       case 'lfoSine':
         return t.lfoSine;
       case 'lfoSaw':

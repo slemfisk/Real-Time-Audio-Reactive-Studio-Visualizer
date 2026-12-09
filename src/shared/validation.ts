@@ -60,6 +60,10 @@ export const ModulationSourceSchema = z.enum([
   'uBeatPulse',
   'uTransient',
   'uStereoWidth',
+  'stemDrums',
+  'stemBass',
+  'stemVocals',
+  'stemOther',
   'lfoSine',
   'lfoSaw',
 ]);
