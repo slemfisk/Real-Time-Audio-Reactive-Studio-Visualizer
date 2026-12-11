@@ -340,15 +340,32 @@ export async function runAnalysis(buffer: PcmSource): Promise<BeatGridAnalysis> 
     return on > 0 ? Math.max(0, (on - off) / on) : 0;
   };
 
+  /**
+   * Low-band (kick) onset on the weaker of alternate beats, relative to the stronger: ~1 when
+   * every beat carries a kick, ~0 when only every other one does (kick + off-beat hats).
+   */
+  const kickBalanceOf = (bpm: number, phase: number): number => {
+    const p = (60 * rate) / bpm;
+    const sums = [0, 0];
+    let n = 0;
+    for (let x = phase; x < frames; x += p, n++) sums[n & 1] += sampleAt(lowOnset, x);
+    const hi = Math.max(sums[0], sums[1]);
+    return hi > 0 ? Math.min(sums[0], sums[1]) / hi : 0;
+  };
+
   let fit = await fitBeats(coarseBpm);
   let beatContrast = beatContrastOf(fit.bpm, fit.phase);
-  // Octave check: at half the real tempo the "off-beats" are beats too, so the contrast collapses
+  // Octave check: at half the real tempo the "off-beats" are beats too, so the contrast drops
   // (a 174 BPM kick pattern read as 87). The prior around 120 BPM picks the slower reading; switch
-  // to the doubled tempo when it separates beats from off-beats clearly better.
-  if (beatContrast < 0.25 && fit.bpm * 2 <= BEAT_GRID_MAX_BPM + 0.5) {
+  // to the doubled tempo when it separates beats from off-beats clearly better AND the kick lands
+  // on every doubled beat. Downbeat accents (a chord change, a crash) keep the half-tempo contrast
+  // near 0.3, hence the loose trigger; the kick balance is what tells a 174 BPM kick on every beat
+  // from an 87 BPM groove whose off-beat hats would otherwise pass for beats.
+  if (beatContrast < 0.5 && fit.bpm * 2 <= BEAT_GRID_MAX_BPM + 0.5) {
     const doubled = await fitBeats(fit.bpm * 2);
     const doubledContrast = beatContrastOf(doubled.bpm, doubled.phase);
-    if (doubledContrast > Math.max(0.35, beatContrast * 2)) {
+    const kickBalance = kickBalanceOf(doubled.bpm, doubled.phase);
+    if (doubledContrast > Math.max(0.35, beatContrast * 2) && kickBalance > 0.5) {
       fit = doubled;
       beatContrast = doubledContrast;
     }
