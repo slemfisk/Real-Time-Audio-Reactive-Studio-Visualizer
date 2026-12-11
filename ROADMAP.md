@@ -86,8 +86,18 @@ Vektor DSP is a real-time WebGL2 audio-reactive studio visualizer with determini
 
 ---
 
-## v3.1 — Studio Polish & Release Readiness (`feat/v3.1-studio-polish` · Implemented)
+## v3.1 — Studio Polish & Release Readiness (`feat/v3.1-studio-polish` · Released `v3.1.0`)
 *Editing safety, a 4K export profile and a clean production build.*
 - [x] **Undo / Redo:** Bounded 50-step history for scene and macro edits, Patch Matrix routes, grade and overlay, camera / optics, Timeline cues and preset loads; one knob drag is one step. `Ctrl/Cmd+Z`, `Ctrl+Shift+Z` / `Ctrl+Y` and top-bar buttons, ignored in text fields and locked during offline renders.
 - [x] **4K 60 fps Export:** 1080p (Standard) or 4K UHD (3840×2160 / 2160×3840 / 2160×2160) at 15 / 30 / 50 Mbps, with a `VideoEncoder.isConfigSupported()` and WebGL size pre-flight that warns and falls back to 1080p when 4K is unavailable.
 - [x] **Build & Assets:** SVG favicon (no `/favicon.ico` 404), Rolldown `codeSplitting` vendor groups and lazy-loaded exporters (main chunk 737 kB → 308 kB, no chunk-size warning).
+
+---
+
+## v3.2 — Quality Gates & Release Hygiene (`feat/v3.2-test-suite` · In Progress)
+*Automated checks on every change, so new features cannot quietly break analysis, persistence or export.*
+- [x] **Unit Test Suite:** Vitest + happy-dom (`npm test`), 69 tests: beat-grid tempo and bar-1 downbeat detection on synthetic stems (exact BPM, within 5 ms), timeline normalization and the pure evaluator, crossovers, 1080p / 4K export sizes, undo / redo (coalescing, 50-step limit, Safe Mode, render lock) and `/p/:slug` save → Zod → JSON → reload round trips.
+- [x] **Beat-Grid Octave Fix:** 160–180 BPM kick patterns with a downbeat accent are no longer read at half tempo, and half-time grooves with off-beat hats are no longer doubled; the doubled tempo now requires a kick on every doubled beat. Covered by regression tests.
+- [ ] **CI Pipeline:** GitHub Actions running `lint`, `test` and `build` on every pull request and on `main`; merges blocked on a red run.
+- [ ] **Browser Smoke Test:** Playwright run against the dev server: load a synthetic stem, play, check zero console errors, then a short 1080p offline render whose MP4 has the expected frame count and duration (covers WebGL2 and WebCodecs, which unit tests cannot).
+- [ ] **Project Metadata & Docs:** Rename the package from `react-example@0.0.0` to `vektor-dsp` at the released version, add a README (setup, `.env` variables, database and Firebase configuration, scripts) and a CHANGELOG built from the `v3.0.0` / `v3.1.0` tags.
