@@ -12,3 +12,8 @@ sample/
 
 # Local preset reference images
 preset_samples/
+
+# Playwright
+test-results/
+playwright-report/
+.playwright-mcp/
